@@ -306,13 +306,22 @@
         applyPlaylistLayout() {
             const useBar = this.shouldUsePlaylistBottomBar();
             const barHeight = this.options.playlistBarHeight || 36;
+            const containerWidth = this.api.container?.clientWidth || window.innerWidth || 0;
+            const drawerWidth = containerWidth > 0 ? Math.min(340, Math.floor(containerWidth * 0.88)) : 340;
+            const isDrawerVisible = Boolean(this.playlistDrawerOpen && this.playlistDrawerElement);
+
+            const targetHeight = useBar ? `calc(100% - ${barHeight}px)` : '100%';
+            const targetWidth = isDrawerVisible ? `calc(100% - ${drawerWidth}px)` : '100%';
 
             if (this.ytPlayerContainer) {
-                if (useBar) {
-                    this.ytPlayerContainer.style.height = `calc(100% - ${barHeight}px)`;
-                } else {
-                    this.ytPlayerContainer.style.height = '100%';
-                }
+                this.ytPlayerContainer.style.setProperty('width', targetWidth, 'important');
+                this.ytPlayerContainer.style.setProperty('height', targetHeight, 'important');
+                this.ytPlayerContainer.style.setProperty('overflow', 'hidden', 'important');
+            }
+
+            if (this.mouseMoveOverlay) {
+                this.mouseMoveOverlay.style.width = targetWidth;
+                this.mouseMoveOverlay.style.height = targetHeight;
             }
 
             if (useBar) {
@@ -325,11 +334,13 @@
             }
 
             if (this.playlistDrawerElement) {
+                this.playlistDrawerElement.style.width = `${drawerWidth}px`;
                 this.playlistDrawerElement.style.bottom = useBar ? `${barHeight}px` : '64px';
             }
 
             if (this.returnButton) {
                 this.returnButton.style.bottom = useBar ? `${barHeight + 6}px` : '8px';
+                this.returnButton.style.left = isDrawerVisible ? `calc((100% - ${drawerWidth}px) / 2)` : '50%';
             }
         }
 
@@ -750,11 +761,11 @@
             this.createPlaylistDrawer();
             this.ensurePlaylistItemsFallback();
             this.playlistDrawerOpen = true;
-            this.applyPlaylistLayout();
 
             if (this.playlistDrawerElement) {
                 this.playlistDrawerElement.style.display = 'flex';
             }
+            this.applyPlaylistLayout();
             this.renderPlaylistDrawerItems();
 
             // Retry API load if still empty
@@ -768,6 +779,7 @@
             if (this.playlistDrawerElement) {
                 this.playlistDrawerElement.style.display = 'none';
             }
+            this.applyPlaylistLayout();
         }
 
         renderPlaylistDrawerItems() {
@@ -2003,19 +2015,13 @@
 
             if (!this.ytPlayerContainer) {
                 this.ytPlayerContainer = document.createElement('div');
-                this.ytPlayerContainer.id = 'yt-player-' + Date.now();
+                this.ytPlayerContainer.id = 'yt-player-wrapper-' + Date.now();
                 this.ytPlayerContainer.className = 'yt-player-container';
-                this.ytPlayerContainer.style.cssText = 'position:absolute;top:0;left:0;width:100%;height:100%;z-index:2;';
+                this.ytPlayerContainer.style.cssText = 'position:absolute;top:0;left:0;width:100%;height:100%;z-index:2;overflow:hidden;background:#000;';
                 // Ensure controls are above YouTube player
                 if (this.api.controls) {
                     this.api.controls.style.zIndex = '10';
                     this.api.controls.style.pointerEvents = 'auto';
-                }
-
-                // Ensure YouTube iframe is visible
-                const ytIframe = this.ytPlayerContainer.querySelector('iframe');
-                if (ytIframe) {
-                    ytIframe.style.pointerEvents = 'auto';
                 }
 
                 this.api.container.insertBefore(this.ytPlayerContainer, this.api.controls);
@@ -2029,6 +2035,16 @@
             if (this.ytPlayer) {
                 this.ytPlayer.destroy();
             }
+
+            // Create a dedicated inner mount node so YT.Player replaces it instead of ytPlayerContainer
+            this.ytPlayerContainer.innerHTML = '';
+            this.ytPlayerMount = document.createElement('div');
+            this.ytPlayerMount.id = 'yt-player-' + Date.now();
+            this.ytPlayerMount.style.cssText = 'position:absolute;top:0;left:0;width:100%;height:100%;';
+            this.ytPlayerContainer.appendChild(this.ytPlayerMount);
+
+            // Apply playlist layout immediately before iframe renders to prevent overlap flashes
+            this.applyPlaylistLayout();
 
             const playerVars = {
                 autoplay: this.options.autoplay ? 1 : 0,
@@ -2077,8 +2093,8 @@
                 }
             }
 
-            // Create YouTube player
-            this.ytPlayer = new YT.Player(this.ytPlayerContainer.id, playerConfig);
+            // Create YouTube player inside the inner mount node so ytPlayerContainer stays attached
+            this.ytPlayer = new YT.Player(this.ytPlayerMount.id, playerConfig);
 
             // Force iframe to fill container properly
             setTimeout(() => {
@@ -6537,6 +6553,7 @@
                 this.ytPlayerContainer.remove();
                 this.ytPlayerContainer = null;
             }
+            this.ytPlayerMount = null;
 
             if (this.bufferMonitorInterval) {
                 clearInterval(this.bufferMonitorInterval);

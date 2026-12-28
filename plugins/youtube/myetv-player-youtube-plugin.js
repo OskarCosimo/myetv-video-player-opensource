@@ -44,6 +44,10 @@
                 // Show YouTube chapters in the timeline
                 showYoutubeChapters: options.showYoutubeChapters !== undefined ? options.showYoutubeChapters : true,
 
+                // Playlist drawer and bottom bar options (bottom bar used when showYouTubeUI is true)
+                showPlaylistBar: options.showPlaylistBar !== undefined ? options.showPlaylistBar : true,
+                playlistBarHeight: options.playlistBarHeight || 36,
+
                 debug: true,
                 ...options
             };
@@ -63,10 +67,18 @@
             this.videoId = this.options.videoId || null;
             this.playlistId = this.options.playlistId || null;
             this.playlistVideos = [];
+            this.playlistItems = [];
             this.currentPlaylistIndex = -1;
             this.playlistLoaded = false;
+            this.playlistItemsLoaded = false;
+            this.playlistCachePrefix = 'myetv_yt_playlist_';
             this.playlistPrevHandler = null;
             this.playlistNextHandler = null;
+            this.playlistBarElement = null;
+            this.playlistDrawerElement = null;
+            this.playlistDrawerOpen = false;
+            this.playlistDrawerBtn = null;
+            this.playlistDrawerBtnHandler = null;
             this.availableQualities = [];
             this.currentQuality = 'default';
             this.currentPlayingQuality = null;
@@ -283,7 +295,669 @@
             this.playlistNextHandler = null;
         }
 
+        shouldUsePlaylistBottomBar() {
+            return Boolean(
+                this.isPlaylistMode() &&
+                this.options.showPlaylistBar &&
+                (this.options.showYouTubeUI || this.nativeControlsActive)
+            );
+        }
+
+        applyPlaylistLayout() {
+            const useBar = this.shouldUsePlaylistBottomBar();
+            const barHeight = this.options.playlistBarHeight || 36;
+
+            if (this.ytPlayerContainer) {
+                if (useBar) {
+                    this.ytPlayerContainer.style.height = `calc(100% - ${barHeight}px)`;
+                } else {
+                    this.ytPlayerContainer.style.height = '100%';
+                }
+            }
+
+            if (useBar) {
+                this.createPlaylistBottomBar();
+                if (this.playlistBarElement) {
+                    this.playlistBarElement.style.display = 'flex';
+                }
+            } else if (this.playlistBarElement) {
+                this.playlistBarElement.style.display = 'none';
+            }
+
+            if (this.playlistDrawerElement) {
+                this.playlistDrawerElement.style.bottom = useBar ? `${barHeight}px` : '64px';
+            }
+
+            if (this.returnButton) {
+                this.returnButton.style.bottom = useBar ? `${barHeight + 6}px` : '8px';
+            }
+        }
+
+        getCachedPlaylistItems(playlistId) {
+            try {
+                const key = this.playlistCachePrefix + playlistId;
+                const cached = localStorage.getItem(key);
+                if (!cached) return null;
+
+                const data = JSON.parse(cached);
+                if (Date.now() - data.timestamp >= this.cacheExpiration) {
+                    localStorage.removeItem(key);
+                    return null;
+                }
+                return Array.isArray(data.items) ? data.items : null;
+            } catch (e) {
+                return null;
+            }
+        }
+
+        setCachedPlaylistItems(playlistId, items) {
+            try {
+                const key = this.playlistCachePrefix + playlistId;
+                localStorage.setItem(key, JSON.stringify({
+                    items: items,
+                    timestamp: Date.now()
+                }));
+            } catch (e) {
+                // Ignore localStorage quota errors
+            }
+        }
+
+        async fetchPlaylistItems(playlistId) {
+            if (!playlistId) return [];
+
+            const cached = this.getCachedPlaylistItems(playlistId);
+            if (cached && cached.length > 0) {
+                return cached;
+            }
+
+            if (!this.options.apiKey) {
+                return [];
+            }
+
+            const items = [];
+            let pageToken = '';
+            let pageCount = 0;
+            const maxPages = 3; // Limit to 150 items to protect API quota
+
+            try {
+                do {
+                    const params = new URLSearchParams({
+                        part: 'snippet,contentDetails',
+                        maxResults: '50',
+                        playlistId: playlistId,
+                        key: this.options.apiKey
+                    });
+                    if (pageToken) {
+                        params.set('pageToken', pageToken);
+                    }
+
+                    const response = await fetch(`https://www.googleapis.com/youtube/v3/playlistItems?${params.toString()}`);
+                    if (!response.ok) {
+                        break;
+                    }
+
+                    const data = await response.json();
+                    if (!Array.isArray(data.items)) {
+                        break;
+                    }
+
+                    data.items.forEach((item, offset) => {
+                        const snippet = item.snippet || {};
+                        const contentDetails = item.contentDetails || {};
+                        const videoId = contentDetails.videoId || snippet.resourceId?.videoId || '';
+                        const title = snippet.title || '';
+                        const position = typeof snippet.position === 'number' ? snippet.position : (items.length + offset);
+                        const thumbs = snippet.thumbnails || {};
+                        const thumbnail = thumbs.medium?.url || thumbs.default?.url || (videoId ? `https://i.ytimg.com/vi/${videoId}/mqdefault.jpg` : '');
+                        const unavailable = title === 'Private video' || title === 'Deleted video';
+
+                        items.push({
+                            index: position,
+                            videoId: videoId,
+                            title: title || `Video ${position + 1}`,
+                            channelTitle: snippet.videoOwnerChannelTitle || '',
+                            thumbnail: thumbnail,
+                            unavailable: unavailable
+                        });
+                    });
+
+                    pageToken = data.nextPageToken || '';
+                    pageCount++;
+                } while (pageToken && pageCount < maxPages);
+
+                if (items.length > 0) {
+                    this.setCachedPlaylistItems(playlistId, items);
+                }
+            } catch (error) {
+                if (this.api.player.options.debug) {
+                    console.warn('[YT Plugin] Failed to fetch playlist items:', error);
+                }
+            }
+
+            return items;
+        }
+
+        buildFallbackPlaylistItems() {
+            const ids = this.getPlaylistVideos();
+            if (!Array.isArray(ids) || ids.length === 0) return [];
+
+            return ids.map((id, index) => ({
+                index: index,
+                videoId: id,
+                title: `Video ${index + 1}`,
+                channelTitle: '',
+                thumbnail: `https://i.ytimg.com/vi/${id}/mqdefault.jpg`,
+                unavailable: false
+            }));
+        }
+
+        async loadPlaylistItems() {
+            if (!this.isPlaylistMode() || this.playlistItemsLoaded) return;
+
+            this.playlistItemsLoaded = true;
+            const targetPlaylistId = this.playlistId;
+            const apiItems = await this.fetchPlaylistItems(targetPlaylistId);
+
+            // Abort if playlist changed while request was in flight
+            if (targetPlaylistId !== this.playlistId) return;
+
+            if (apiItems.length > 0) {
+                this.playlistItems = apiItems;
+            } else {
+                this.playlistItems = this.buildFallbackPlaylistItems();
+            }
+
+            this.updatePlaylistBarUI();
+            if (this.playlistDrawerOpen) {
+                this.renderPlaylistDrawerItems();
+            }
+        }
+
+        ensurePlaylistItemsFallback() {
+            if (!this.isPlaylistMode()) return;
+            if (this.playlistItems.length === 0) {
+                const fallback = this.buildFallbackPlaylistItems();
+                if (fallback.length > 0) {
+                    this.playlistItems = fallback;
+                    this.updatePlaylistBarUI();
+                    if (this.playlistDrawerOpen) {
+                        this.renderPlaylistDrawerItems();
+                    }
+                }
+            }
+        }
+
+        createPlaylistBottomBar() {
+            if (this.playlistBarElement || !this.api.container) return;
+
+            const barHeight = this.options.playlistBarHeight || 36;
+            const bar = document.createElement('div');
+            bar.className = 'yt-playlist-bar';
+            bar.style.cssText = `
+                position: absolute;
+                left: 0;
+                right: 0;
+                bottom: 0;
+                height: ${barHeight}px;
+                background: #141414;
+                border-top: 1px solid rgba(255, 255, 255, 0.12);
+                color: #fff;
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                padding: 0 10px;
+                gap: 8px;
+                z-index: 25;
+                font-family: Arial, sans-serif;
+                font-size: 13px;
+                box-sizing: border-box;
+                user-select: none;
+            `;
+
+            const stopPropagation = (e) => e.stopPropagation();
+            bar.addEventListener('click', stopPropagation);
+            bar.addEventListener('mousedown', stopPropagation);
+            bar.addEventListener('touchstart', stopPropagation, { passive: true });
+
+            const btnBaseStyle = `
+                background: transparent;
+                border: 1px solid rgba(255, 255, 255, 0.18);
+                color: #fff;
+                height: 26px;
+                border-radius: 4px;
+                cursor: pointer;
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                padding: 0 8px;
+                font-size: 12px;
+                line-height: 1;
+            `;
+
+            const navGroup = document.createElement('div');
+            navGroup.style.cssText = 'display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0;';
+
+            const prevBtn = document.createElement('button');
+            prevBtn.type = 'button';
+            prevBtn.className = 'yt-playlist-bar-prev';
+            prevBtn.title = 'Previous';
+            prevBtn.style.cssText = btnBaseStyle;
+            prevBtn.innerHTML = '<svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M3.5 12V4l7 4zm8-8v8l-7-4z"/></svg>';
+            prevBtn.addEventListener('click', () => this.previousPlaylistVideo());
+
+            const nextBtn = document.createElement('button');
+            nextBtn.type = 'button';
+            nextBtn.className = 'yt-playlist-bar-next';
+            nextBtn.title = 'Next';
+            nextBtn.style.cssText = btnBaseStyle;
+            nextBtn.innerHTML = '<svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M12.5 4v8l-7-4zm-8 0v8l7-4z"/></svg>';
+            nextBtn.addEventListener('click', () => this.nextPlaylistVideo());
+
+            navGroup.appendChild(prevBtn);
+            navGroup.appendChild(nextBtn);
+
+            const toggleBtn = document.createElement('button');
+            toggleBtn.type = 'button';
+            toggleBtn.className = 'yt-playlist-bar-toggle';
+            toggleBtn.style.cssText = `
+                ${btnBaseStyle}
+                flex: 1;
+                min-width: 0;
+                justify-content: space-between;
+                gap: 8px;
+                background: rgba(255, 255, 255, 0.06);
+                border-color: rgba(255, 255, 255, 0.14);
+                padding: 0 10px;
+                text-align: left;
+            `;
+
+            const labelWrap = document.createElement('span');
+            labelWrap.style.cssText = 'display: inline-flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden;';
+
+            const listIcon = document.createElement('span');
+            listIcon.style.cssText = 'display: inline-flex; flex-shrink: 0;';
+            listIcon.innerHTML = '<svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><path d="M3 10h11v2H3zm0-4h11v2H3zm0 8h7v2H3zm13-1v8l6-4z"/></svg>';
+
+            const titleSpan = document.createElement('span');
+            titleSpan.className = 'yt-playlist-bar-title';
+            titleSpan.style.cssText = 'overflow: hidden; text-overflow: ellipsis; white-space: nowrap;';
+            titleSpan.textContent = 'Playlist';
+
+            labelWrap.appendChild(listIcon);
+            labelWrap.appendChild(titleSpan);
+
+            const countSpan = document.createElement('span');
+            countSpan.className = 'yt-playlist-bar-count';
+            countSpan.style.cssText = 'flex-shrink: 0; opacity: 0.8; font-size: 11px;';
+
+            toggleBtn.appendChild(labelWrap);
+            toggleBtn.appendChild(countSpan);
+            toggleBtn.addEventListener('click', () => this.togglePlaylistDrawer());
+
+            bar.appendChild(navGroup);
+            bar.appendChild(toggleBtn);
+            this.api.container.appendChild(bar);
+            this.playlistBarElement = bar;
+        }
+
+        createPlaylistControlButton() {
+            if (!this.api.container) return;
+
+            const shouldShowCustomBtn = this.isPlaylistMode() && !this.options.showYouTubeUI && !this.nativeControlsActive;
+            if (!shouldShowCustomBtn) {
+                if (this.playlistDrawerBtn) {
+                    this.playlistDrawerBtn.style.display = 'none';
+                }
+                return;
+            }
+
+            if (!this.playlistDrawerBtn) {
+                const controlsRight = this.api.container.querySelector('.controls-right');
+                if (!controlsRight) return;
+
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = 'control-btn yt-playlist-drawer-btn';
+                btn.title = 'Playlist';
+                btn.style.cssText = 'display: inline-flex; align-items: center; gap: 4px; font-size: 11px;';
+
+                const iconSpan = document.createElement('span');
+                iconSpan.style.cssText = 'display: inline-flex; align-items: center;';
+                iconSpan.innerHTML = '<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M3 10h11v2H3zm0-4h11v2H3zm0 8h7v2H3zm13-1v8l6-4z"/></svg>';
+
+                const badgeSpan = document.createElement('span');
+                badgeSpan.className = 'yt-playlist-btn-count';
+                badgeSpan.textContent = '';
+
+                btn.appendChild(iconSpan);
+                btn.appendChild(badgeSpan);
+
+                this.playlistDrawerBtnHandler = (e) => {
+                    e.stopPropagation();
+                    this.togglePlaylistDrawer();
+                };
+                btn.addEventListener('click', this.playlistDrawerBtnHandler);
+
+                const nextBtn = controlsRight.querySelector('.playlist-next-btn');
+                if (nextBtn && nextBtn.nextSibling) {
+                    controlsRight.insertBefore(btn, nextBtn.nextSibling);
+                } else {
+                    const ytControlsBtn = controlsRight.querySelector('.youtube-controls-btn');
+                    const qualityControl = controlsRight.querySelector('.quality-control');
+                    const fullscreenBtn = controlsRight.querySelector('.fullscreen-btn');
+                    const anchor = ytControlsBtn || qualityControl || fullscreenBtn;
+                    if (anchor) {
+                        controlsRight.insertBefore(btn, anchor);
+                    } else {
+                        controlsRight.appendChild(btn);
+                    }
+                }
+
+                this.playlistDrawerBtn = btn;
+            }
+
+            this.playlistDrawerBtn.style.display = 'inline-flex';
+            const badgeSpan = this.playlistDrawerBtn.querySelector('.yt-playlist-btn-count');
+            if (badgeSpan) {
+                const playlist = this.getPlaylistVideos();
+                const total = playlist.length || this.playlistItems.length;
+                const currentIndex = this.getCurrentPlaylistIndex();
+                badgeSpan.textContent = (total > 0 && currentIndex >= 0) ? `${currentIndex + 1}/${total}` : '';
+            }
+        }
+
+        createPlaylistDrawer() {
+            if (this.playlistDrawerElement || !this.api.container) return;
+
+            const drawer = document.createElement('div');
+            drawer.className = 'yt-playlist-drawer';
+            drawer.style.cssText = `
+                position: absolute;
+                top: 0;
+                right: 0;
+                bottom: ${this.shouldUsePlaylistBottomBar() ? (this.options.playlistBarHeight || 36) : 64}px;
+                width: min(340px, 88%);
+                background: rgba(18, 18, 18, 0.96);
+                border-left: 1px solid rgba(255, 255, 255, 0.14);
+                color: #fff;
+                z-index: 30;
+                display: none;
+                flex-direction: column;
+                box-shadow: -6px 0 24px rgba(0, 0, 0, 0.55);
+                font-family: Arial, sans-serif;
+            `;
+
+            const stopPropagation = (e) => e.stopPropagation();
+            drawer.addEventListener('click', stopPropagation);
+            drawer.addEventListener('mousedown', stopPropagation);
+            drawer.addEventListener('wheel', stopPropagation, { passive: true });
+            drawer.addEventListener('touchstart', stopPropagation, { passive: true });
+
+            const header = document.createElement('div');
+            header.style.cssText = `
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                padding: 10px 12px;
+                border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+                flex-shrink: 0;
+            `;
+
+            const title = document.createElement('div');
+            title.className = 'yt-playlist-drawer-title';
+            title.style.cssText = 'font-size: 13px; font-weight: 600;';
+            title.textContent = 'Playlist';
+
+            const closeBtn = document.createElement('button');
+            closeBtn.type = 'button';
+            closeBtn.setAttribute('aria-label', 'Close playlist');
+            closeBtn.style.cssText = `
+                background: transparent;
+                border: none;
+                color: #fff;
+                font-size: 20px;
+                line-height: 1;
+                cursor: pointer;
+                padding: 0 4px;
+            `;
+            closeBtn.textContent = '×';
+            closeBtn.addEventListener('click', () => this.closePlaylistDrawer());
+
+            header.appendChild(title);
+            header.appendChild(closeBtn);
+
+            const list = document.createElement('div');
+            list.className = 'yt-playlist-drawer-list';
+            list.style.cssText = 'flex: 1; overflow-y: auto; padding: 6px 0;';
+
+            drawer.appendChild(header);
+            drawer.appendChild(list);
+            this.api.container.appendChild(drawer);
+            this.playlistDrawerElement = drawer;
+        }
+
+        togglePlaylistDrawer() {
+            if (this.playlistDrawerOpen) {
+                this.closePlaylistDrawer();
+            } else {
+                this.openPlaylistDrawer();
+            }
+        }
+
+        openPlaylistDrawer() {
+            if (!this.isPlaylistMode()) return;
+
+            this.createPlaylistDrawer();
+            this.ensurePlaylistItemsFallback();
+            this.playlistDrawerOpen = true;
+            this.applyPlaylistLayout();
+
+            if (this.playlistDrawerElement) {
+                this.playlistDrawerElement.style.display = 'flex';
+            }
+            this.renderPlaylistDrawerItems();
+
+            // Retry API load if still empty
+            if (!this.playlistItemsLoaded) {
+                this.loadPlaylistItems();
+            }
+        }
+
+        closePlaylistDrawer() {
+            this.playlistDrawerOpen = false;
+            if (this.playlistDrawerElement) {
+                this.playlistDrawerElement.style.display = 'none';
+            }
+        }
+
+        renderPlaylistDrawerItems() {
+            if (!this.playlistDrawerElement) return;
+
+            const titleEl = this.playlistDrawerElement.querySelector('.yt-playlist-drawer-title');
+            const listEl = this.playlistDrawerElement.querySelector('.yt-playlist-drawer-list');
+            if (!listEl) return;
+
+            const items = this.playlistItems.length > 0 ? this.playlistItems : this.buildFallbackPlaylistItems();
+            const currentIndex = this.getCurrentPlaylistIndex();
+            const totalCount = this.getPlaylistVideos().length || items.length;
+
+            if (titleEl) {
+                titleEl.textContent = (totalCount > 0 && currentIndex >= 0)
+                    ? `Playlist (${currentIndex + 1}/${totalCount})`
+                    : (totalCount > 0 ? `Playlist (${totalCount})` : 'Playlist');
+            }
+
+            listEl.textContent = '';
+
+            if (items.length === 0) {
+                const empty = document.createElement('div');
+                empty.style.cssText = 'padding: 16px 14px; font-size: 12px; color: rgba(255,255,255,0.65);';
+                empty.textContent = 'No playlist items available.';
+                listEl.appendChild(empty);
+                return;
+            }
+
+            let activeRow = null;
+
+            items.forEach((item) => {
+                const isActive = (currentIndex >= 0 && item.index === currentIndex) || (this.videoId && item.videoId === this.videoId && currentIndex < 0);
+
+                const row = document.createElement('div');
+                row.style.cssText = `
+                    display: flex;
+                    align-items: center;
+                    gap: 8px;
+                    padding: 7px 10px;
+                    cursor: ${item.unavailable ? 'not-allowed' : 'pointer'};
+                    opacity: ${item.unavailable ? '0.45' : '1'};
+                    background: ${isActive ? 'rgba(255, 255, 255, 0.16)' : 'transparent'};
+                    border-left: 3px solid ${isActive ? '#ff0000' : 'transparent'};
+                    transition: background 0.15s;
+                `;
+
+                if (!item.unavailable) {
+                    row.addEventListener('mouseenter', () => {
+                        if (!isActive) row.style.background = 'rgba(255, 255, 255, 0.08)';
+                    });
+                    row.addEventListener('mouseleave', () => {
+                        if (!isActive) row.style.background = 'transparent';
+                    });
+                    row.addEventListener('click', () => {
+                        if (!this.ytPlayer) return;
+                        this.resetEndDetectionState();
+                        this.lastSeekTimestamp = Date.now();
+                        try {
+                            this.ytPlayer.playVideoAt(item.index);
+                            this.currentPlaylistIndex = item.index;
+                            if (item.videoId) this.videoId = item.videoId;
+                            this.updatePlaylistButtonsUI();
+                            this.renderPlaylistDrawerItems();
+                        } catch (err) {
+                            if (this.api.player.options.debug) {
+                                console.error('[YT Plugin] Error playing playlist item:', err);
+                            }
+                        }
+                    });
+                }
+
+                const num = document.createElement('span');
+                num.style.cssText = 'width: 22px; text-align: center; font-size: 11px; color: rgba(255,255,255,0.65); flex-shrink: 0;';
+                num.textContent = isActive ? '▶' : String(item.index + 1);
+                row.appendChild(num);
+
+                if (item.thumbnail) {
+                    const thumb = document.createElement('img');
+                    thumb.src = item.thumbnail;
+                    thumb.alt = '';
+                    thumb.loading = 'lazy';
+                    thumb.style.cssText = 'width: 72px; height: 40px; object-fit: cover; border-radius: 3px; flex-shrink: 0; background: #000;';
+                    row.appendChild(thumb);
+                }
+
+                const info = document.createElement('div');
+                info.style.cssText = 'flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px;';
+
+                const itemTitle = document.createElement('div');
+                itemTitle.style.cssText = 'font-size: 12px; font-weight: 500; line-height: 1.25; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;';
+                itemTitle.textContent = item.title;
+                info.appendChild(itemTitle);
+
+                if (item.channelTitle) {
+                    const channel = document.createElement('div');
+                    channel.style.cssText = 'font-size: 11px; color: rgba(255,255,255,0.6); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;';
+                    channel.textContent = item.channelTitle;
+                    info.appendChild(channel);
+                }
+
+                row.appendChild(info);
+                listEl.appendChild(row);
+
+                if (isActive) {
+                    activeRow = row;
+                }
+            });
+
+            if (activeRow) {
+                activeRow.scrollIntoView({ block: 'nearest' });
+            }
+        }
+
+        updatePlaylistBarUI() {
+            if (!this.playlistBarElement) return;
+
+            const playlist = this.getPlaylistVideos();
+            const total = playlist.length || this.playlistItems.length;
+            const currentIndex = this.getCurrentPlaylistIndex();
+
+            const prevBtn = this.playlistBarElement.querySelector('.yt-playlist-bar-prev');
+            const nextBtn = this.playlistBarElement.querySelector('.yt-playlist-bar-next');
+            const titleEl = this.playlistBarElement.querySelector('.yt-playlist-bar-title');
+            const countEl = this.playlistBarElement.querySelector('.yt-playlist-bar-count');
+
+            const canGoPrev = (total > 0 && currentIndex >= 0) ? currentIndex > 0 : true;
+            const canGoNext = (total > 0 && currentIndex >= 0) ? currentIndex < total - 1 : true;
+
+            if (prevBtn) {
+                prevBtn.disabled = !canGoPrev;
+                prevBtn.style.opacity = canGoPrev ? '1' : '0.4';
+                prevBtn.style.cursor = canGoPrev ? 'pointer' : 'not-allowed';
+            }
+            if (nextBtn) {
+                nextBtn.disabled = !canGoNext;
+                nextBtn.style.opacity = canGoNext ? '1' : '0.4';
+                nextBtn.style.cursor = canGoNext ? 'pointer' : 'not-allowed';
+            }
+
+            let activeTitle = 'Playlist';
+            const currentItem = this.playlistItems.find(it => (currentIndex >= 0 && it.index === currentIndex) || (this.videoId && it.videoId === this.videoId));
+            if (currentItem && currentItem.title) {
+                activeTitle = currentItem.title;
+            } else if (this.ytPlayer && typeof this.ytPlayer.getVideoData === 'function') {
+                try {
+                    const vd = this.ytPlayer.getVideoData();
+                    if (vd && vd.title) activeTitle = vd.title;
+                } catch (e) {
+                    // Ignore
+                }
+            }
+
+            if (titleEl) titleEl.textContent = activeTitle;
+            if (countEl) {
+                countEl.textContent = (total > 0 && currentIndex >= 0)
+                    ? `${currentIndex + 1} / ${total} ▲`
+                    : (total > 0 ? `${total} ▲` : '▲');
+            }
+        }
+
+        removePlaylistUI() {
+            this.closePlaylistDrawer();
+
+            if (this.playlistBarElement) {
+                this.playlistBarElement.remove();
+                this.playlistBarElement = null;
+            }
+            if (this.playlistDrawerElement) {
+                this.playlistDrawerElement.remove();
+                this.playlistDrawerElement = null;
+            }
+            if (this.playlistDrawerBtn) {
+                if (this.playlistDrawerBtnHandler) {
+                    this.playlistDrawerBtn.removeEventListener('click', this.playlistDrawerBtnHandler);
+                }
+                this.playlistDrawerBtn.remove();
+                this.playlistDrawerBtn = null;
+                this.playlistDrawerBtnHandler = null;
+            }
+            if (this.ytPlayerContainer) {
+                this.ytPlayerContainer.style.height = '100%';
+            }
+        }
+
         updatePlaylistButtonsUI() {
+            this.applyPlaylistLayout();
+            this.updatePlaylistBarUI();
+            this.createPlaylistControlButton();
+
             const prevBtn = this.api.container?.querySelector('.playlist-prev-btn');
             const nextBtn = this.api.container?.querySelector('.playlist-next-btn');
             if (!prevBtn || !nextBtn) return;
@@ -328,6 +1002,7 @@
                 return;
             }
 
+            this.ensurePlaylistItemsFallback();
             const playlist = this.getPlaylistVideos();
             const currentIndex = this.getCurrentPlaylistIndex();
 
@@ -368,6 +1043,9 @@
             }
 
             this.updatePlaylistButtonsUI();
+            if (this.playlistDrawerOpen) {
+                this.renderPlaylistDrawerItems();
+            }
         }
 
         /**
@@ -1306,8 +1984,11 @@
             this.videoId = normalizedVideoId;
             this.playlistId = normalizedPlaylistId;
             this.playlistVideos = [];
+            this.playlistItems = [];
             this.currentPlaylistIndex = -1;
             this.playlistLoaded = false;
+            this.playlistItemsLoaded = false;
+            this.closePlaylistDrawer();
             this.qualityCheckAttempts = 0;
             this.captionCheckAttempts = 0;
             this.subtitlesMenuCreated = false;
@@ -1786,7 +2467,11 @@
                     // Ignore until playlist metadata becomes available
                 }
                 this.updatePlaylistButtonsUI();
-                setTimeout(() => this.updatePlaylistButtonsUI(), 800);
+                this.loadPlaylistItems();
+                setTimeout(() => {
+                    this.ensurePlaylistItemsFallback();
+                    this.updatePlaylistButtonsUI();
+                }, 800);
             }
 
             // Enable YouTube clicks if option is set
@@ -3106,10 +3791,13 @@
     `;
             this.returnButton.title = 'Return to Custom Controls';
 
-            // Style the button - square and lower height
+            // Style the button - lift above bottom playlist bar when active
+            const returnBottom = this.shouldUsePlaylistBottomBar()
+                ? (this.options.playlistBarHeight || 36) + 6
+                : 8;
             this.returnButton.style.cssText = `
         position: absolute;
-        bottom: 8px;
+        bottom: ${returnBottom}px;
         left: 50%;
         transform: translateX(-50%);
         z-index: 999;
@@ -5741,7 +6429,7 @@
                 const keys = [];
                 for (let i = 0; i < localStorage.length; i++) {
                     const key = localStorage.key(i);
-                    if (key && key.startsWith(this.cachePrefix)) {
+                    if (key && (key.startsWith(this.cachePrefix) || key.startsWith(this.playlistCachePrefix))) {
                         keys.push(key);
                     }
                 }
@@ -5800,9 +6488,12 @@
 
             this.resetEndDetectionState();
             this.unbindPlaylistButtons();
+            this.removePlaylistUI();
             this.playlistVideos = [];
+            this.playlistItems = [];
             this.currentPlaylistIndex = -1;
             this.playlistLoaded = false;
+            this.playlistItemsLoaded = false;
 
             // Stop cursor sync interval
             if (this.cursorSyncInterval) {

@@ -1,5 +1,5 @@
 # MYETV Player - YouTube Plugin
-Official YouTube integration plugin for MYETV Video Player. Play YouTube videos directly in your player with full control and quality management.
+Official YouTube integration plugin for MYETV Video Player. Play YouTube videos and playlists directly in your player with full control, playlist drawer navigation, and quality management.
 
 ---
 
@@ -10,6 +10,7 @@ Official YouTube integration plugin for MYETV Video Player. Play YouTube videos 
 - [Quick Start](#quick-start)
 - [Configuration Options](#configuration-options)
 - [Usage Methods](#usage-methods)
+- [Playlist Support](#playlist-support)
 - [API Methods](#api-methods)
 - [Events](#events)
 - [Quality Control](#quality-control)
@@ -21,13 +22,17 @@ Official YouTube integration plugin for MYETV Video Player. Play YouTube videos 
 
 ## Features
 
-- **Full YouTube Integration**: Play any YouTube video using video ID or URL
-- **Auto-Detection**: Automatically detects YouTube URLs from multiple sources
+- **Full YouTube Integration**: Play any YouTube video or playlist using ID or URL
+- **Native YouTube Playlist Support**: Supports playlist-only URLs (`/playlist?list=...`, `/playlist/...`) and video + playlist URLs (`watch?v=...&list=...`)
+- **Playlist Drawer & Bottom Bar**:
+  - When `showYouTubeUI: true`, adds a dedicated non-overlapping bottom bar and resizes the YouTube iframe above it (`calc(100% - playlistBarHeight)`)
+  - When `showYouTubeUI: false`, integrates Prev/Next controls and a playlist toggle button inside MYETV Player's custom control bar
+- **Auto-Detection**: Automatically detects YouTube video and playlist IDs from multiple sources
 - **Quality Control**: Manage video quality (144p to 4K) with custom quality menu
 - **Smart Loading**: Asynchronous YouTube IFrame API loading
 - **Seamless Sync**: Synchronizes player controls with YouTube player
 - **Flexible UI**: Show/hide YouTube native controls
-- **Event System**: Rich event callbacks for all YouTube player states
+- **Event System**: Rich event callbacks for all YouTube player states and playlist changes
 - **Easy Integration**: Works with existing MYETV Player installations
 - **Responsive**: Works on desktop and mobile devices
 
@@ -98,10 +103,13 @@ import './plugins/myetv-player-youtube-plugin.js';
 const player = new MYETVPlayer('myVideo', {
     plugins: {
         youtube: {
-            // YouTube video ID (required if not using auto-detection)
+            // YouTube video ID (optional when playlistId is provided or using auto-detection)
             videoId: 'dQw4w9WgXcQ',
 
-            // YouTube Data API key (optional, for improved features)
+            // YouTube playlist ID (can be used alone or together with videoId)
+            playlistId: null,
+
+            // YouTube Data API v3 key (optional; used for chapters, channel watermark, and playlist titles/thumbnails)
             apiKey: null,
 
             // Auto-play video on load
@@ -113,23 +121,31 @@ const player = new MYETVPlayer('myVideo', {
             // Show the button on the controlbar to enable the YouTube native controls temporarily
             showNativeControlsButton: true,
 
-            // To remember the user preferences when click on the native button
-            rememberNativeControlsPreference: true
+            // Remember the user preference when clicking the native controls button
+            rememberNativeControlsPreference: true,
 
-            // Extract and show the Youtube chapters (API Key is required)
-            showYoutubeChapters : true,
+            // Extract and show YouTube chapters (API Key is required)
+            showYoutubeChapters: true,
 
-            // Use the no-cookie.com domain instead of the youtube main domain
+            // Show dedicated bottom playlist bar when showYouTubeUI is true (or native controls are active)
+            showPlaylistBar: true,
+
+            // Height in pixels of the bottom playlist bar
+            playlistBarHeight: 36,
+
+            // Use the youtube-nocookie.com domain instead of the main youtube.com domain
             noCookie: false,
 
-            controlBarOpacity: 0.95,     // The controlbar opacity or semi-transparency or transparency - values: from 0 to 1
+            // Controlbar opacity or semi-transparency (values from 0 to 1)
+            controlBarOpacity: 0.95,
 
-            titleOverlayOpacity: 0.95,    // The overlay title opacity or semi-transparency or transparency - values: from 0 to 1
+            // Overlay title opacity or semi-transparency (values from 0 to 1)
+            titleOverlayOpacity: 0.95,
 
-            // enable or disable the mouse click over the Youtube player also if showYouTubeUI is false
+            // Enable or disable mouse clicks directly over the YouTube player even if showYouTubeUI is false
             mouseClick: false,
 
-            // Auto-detect video ID from data attributes and sources
+            // Auto-detect video ID and playlist ID from data attributes and sources
             autoLoadFromData: true,
 
             // Initial quality ('auto', 'tiny', 'small', 'medium', 'large', 'hd720', 'hd1080', 'hd1440', 'hd2160', 'highres')
@@ -138,7 +154,10 @@ const player = new MYETVPlayer('myVideo', {
             // Enable quality control in player UI
             enableQualityControl: true,
 
-            // enable channel information retrieval (API key is required)
+            // Enable captions/subtitles control
+            enableCaptions: true,
+
+            // Enable channel information retrieval for watermark (API Key is required)
             enableChannelWatermark: false,
 
             // Set the default language for auto subtitles
@@ -168,8 +187,16 @@ const player = new MYETVPlayer('myVideo', {
 ### Method 1: Using Data Attributes (Recommended)
 
 ```html
+<!-- Single video -->
 <video id="myVideo" class="video-player"
        data-video-id="dQw4w9WgXcQ"
+       data-video-type="youtube">
+</video>
+
+<!-- Playlist (with optional starting videoId) -->
+<video id="myPlaylist" class="video-player"
+       data-video-id="3Rgrd-dCCEs"
+       data-playlist-id="PLbfQKeDVlC1c"
        data-video-type="youtube">
 </video>
 
@@ -188,7 +215,13 @@ const player = new MYETVPlayer('myVideo', {
 
 ```html
 <video id="myVideo" class="video-player">
-    <source src="https://www.youtube.com/watch?v=dQw4w9WgXcQ" 
+    <source src="https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+            type="video/youtube">
+</video>
+
+<!-- Or a playlist URL -->
+<video id="myPlaylist" class="video-player">
+    <source src="https://www.youtube.com/playlist?list=PLbfQKeDVlC1c"
             type="video/youtube">
 </video>
 
@@ -199,7 +232,7 @@ const player = new MYETVPlayer('myVideo', {
 </script>
 ```
 
-### Method 3: Load Video Dynamically
+### Method 3: Load Video or Playlist Dynamically
 
 ```html
 <video id="myVideo" class="video-player"></video>
@@ -209,40 +242,83 @@ const player = new MYETVPlayer('myVideo', {
         plugins: { youtube: {} }
     });
 
-    // Load YouTube video after initialization
+    // Load a single YouTube video after initialization
     player.loadYouTubeVideo('dQw4w9WgXcQ');
 
-    // Or with options
+    // Load a video with playerVars options
     player.loadYouTubeVideo('dQw4w9WgXcQ', {
         playerVars: {
             autoplay: 1,
             start: 30 // Start at 30 seconds
         }
     });
+
+    // Load a YouTube playlist
+    player.loadYouTubePlaylist('PLbfQKeDVlC1c');
+
+    // Load a YouTube playlist starting from a specific video
+    player.loadYouTubePlaylist('PLbfQKeDVlC1c', {
+        videoId: '3Rgrd-dCCEs'
+    });
 </script>
 ```
 
-### Method 4: YouTube video id in the initialization option
+### Method 4: Video ID / Playlist ID in Initialization Options
 
 ```html
-<video id="myVideo" class="video-player">
-</video>
+<video id="myVideo" class="video-player"></video>
 
 <script>
     const player = new MYETVPlayer('myVideo', {
-        plugins: { youtube: {
-videoId: 'dQw4w9WgXcQ', // YouTube video ID
-autoplay: true
-} }
+        plugins: {
+            youtube: {
+                playlistId: 'PLbfQKeDVlC1c',
+                videoId: '3Rgrd-dCCEs', // Optional: start playback from this item
+                apiKey: 'YOUR_YOUTUBE_DATA_API_KEY', // Optional: enables titles/thumbnails in playlist drawer
+                showYouTubeUI: true,
+                showPlaylistBar: true,
+                playlistBarHeight: 36,
+                autoplay: true
+            }
+        }
     });
 </script>
 ```
 
 **Supported URL Formats:**
 - `https://www.youtube.com/watch?v=VIDEO_ID`
-- `https://youtu.be/VIDEO_ID`
+- `https://www.youtube.com/watch?v=VIDEO_ID&list=PLAYLIST_ID`
+- `https://www.youtube.com/playlist?list=PLAYLIST_ID`
+- `https://www.youtube.com/playlist/PLAYLIST_ID`
+- `https://youtu.be/VIDEO_ID` (with optional `?list=PLAYLIST_ID`)
+- `https://youtu.be/live/VIDEO_ID`
 - `https://www.youtube.com/embed/VIDEO_ID`
+- `https://www.youtube.com/shorts/VIDEO_ID`
+- `https://www.youtube.com/live/VIDEO_ID`
+- `https://www.youtube.com/v/VIDEO_ID`
 - `VIDEO_ID` (11-character ID directly)
+
+---
+
+## Playlist Support
+
+Because the native YouTube IFrame embed only displays Previous/Next buttons without a tracklist drawer, the plugin adds a built-in playlist UI that adapts automatically to the active control mode:
+
+- **With `showYouTubeUI: true` (or when native YouTube controls are toggled on):**
+  - If `showPlaylistBar: true`, a fixed bottom bar (`playlistBarHeight`, default `36px`) is rendered underneath the player.
+  - The YouTube iframe container is resized to `calc(100% - playlistBarHeight)` so the bar never overlaps the video or YouTube's native controls.
+  - The bar provides **Previous**, **Next**, current item title, position counter (`1 / 12 ▲`), and toggles the playlist drawer.
+  - When temporarily returning from custom UI to native UI via the native controls button, the return button is automatically lifted above the playlist bar.
+- **With `showYouTubeUI: false`:**
+  - The custom player's `.playlist-prev-btn` and `.playlist-next-btn` buttons are enabled and wired to YouTube's playlist navigation.
+  - A playlist toggle button with the current index badge (`1/12`) is added to `.controls-right` to open the same playlist drawer.
+- **Playlist Drawer Data & Caching:**
+  - When `apiKey` is provided, the plugin fetches full item metadata (`title`, `channelTitle`, `thumbnail`, `position`) from YouTube Data API v3 (`playlistItems`, up to 3 pages / 150 items) and caches results in `localStorage` for 6 hours (`myetv_yt_playlist_*`).
+  - Without an `apiKey` (or for playlists unavailable via Data API such as private playlists or some Mix/Radio playlists), it falls back to `ytPlayer.getPlaylist()` IDs and YouTube thumbnail URLs so items remain clickable.
+- **End & Error Behavior:**
+  - Intermediate video endings are ignored so YouTube advances automatically to the next item; the player's `ended` event is fired only when the last item finishes.
+  - YouTube Shorts auto-loop end detection is skipped for intermediate playlist items.
+  - If a playlist item fails to play (unavailable/private/deleted) and it is not the last item, the plugin automatically skips to the next video.
 
 ---
 
@@ -252,7 +328,7 @@ The YouTube plugin adds the following methods to your player instance:
 
 ### `player.loadYouTubeVideo(videoId, options)`
 
-Load a YouTube video by ID.
+Load a YouTube video by ID (optionally inside a playlist).
 
 ```javascript
 // Basic usage
@@ -260,6 +336,7 @@ player.loadYouTubeVideo('dQw4w9WgXcQ');
 
 // With options
 player.loadYouTubeVideo('dQw4w9WgXcQ', {
+    playlistId: 'PLbfQKeDVlC1c', // Optional
     playerVars: {
         autoplay: 1,
         start: 60,      // Start at 1 minute
@@ -270,9 +347,35 @@ player.loadYouTubeVideo('dQw4w9WgXcQ', {
 ```
 
 **Parameters:**
-- `videoId` (String): YouTube video ID
+- `videoId` (String|null): YouTube video ID (can be `null` if `options.playlistId` is set)
 - `options` (Object): Optional configuration
+  - `playlistId` (String): Optional YouTube playlist ID
   - `playerVars` (Object): YouTube player parameters
+
+**Returns:** void
+
+---
+
+### `player.loadYouTubePlaylist(playlistId, options)`
+
+Load a YouTube playlist by ID.
+
+```javascript
+// Load playlist from first item
+player.loadYouTubePlaylist('PLbfQKeDVlC1c');
+
+// Load playlist starting at a specific video
+player.loadYouTubePlaylist('PLbfQKeDVlC1c', {
+    videoId: '3Rgrd-dCCEs',
+    playerVars: {
+        autoplay: 1
+    }
+});
+```
+
+**Parameters:**
+- `playlistId` (String): YouTube playlist ID
+- `options` (Object): Optional configuration (`videoId`, `playerVars`)
 
 **Returns:** void
 
@@ -288,6 +391,19 @@ console.log('Current video ID:', videoId);
 ```
 
 **Returns:** String - YouTube video ID or null
+
+---
+
+### `player.getYouTubePlaylistId()`
+
+Get the currently loaded YouTube playlist ID.
+
+```javascript
+const playlistId = player.getYouTubePlaylistId();
+console.log('Current playlist ID:', playlistId);
+```
+
+**Returns:** String - YouTube playlist ID or null
 
 ---
 
@@ -307,6 +423,59 @@ if (player.isYouTubeActive()) {
 
 ---
 
+### `player.isYouTubePlaylistActive()`
+
+Check if the plugin is currently playing a YouTube playlist.
+
+```javascript
+if (player.isYouTubePlaylistActive()) {
+    console.log('YouTube playlist mode is active');
+}
+```
+
+**Returns:** Boolean
+
+---
+
+### `player.getYouTubePlaylist()`
+
+Get the array of video IDs in the active YouTube playlist.
+
+```javascript
+const videoIds = player.getYouTubePlaylist();
+console.log('Playlist items:', videoIds);
+```
+
+**Returns:** Array of video ID strings
+
+---
+
+### `player.getYouTubePlaylistIndex()`
+
+Get the zero-based index of the currently playing video in the YouTube playlist.
+
+```javascript
+const index = player.getYouTubePlaylistIndex();
+console.log('Current playlist index:', index);
+```
+
+**Returns:** Number (`-1` if not available)
+
+---
+
+### `player.nextYouTubeVideo()` / `player.prevYouTubeVideo()`
+
+Navigate to the next or previous video in the active YouTube playlist. (The core `player.nextVideo()` and `player.prevVideo()` methods are also automatically routed here while a YouTube playlist is active.)
+
+```javascript
+player.nextYouTubeVideo();
+player.prevYouTubeVideo();
+```
+
+**Returns:** Boolean - Success status
+
+---
+
 ### `player.getYouTubeQualities()`
 
 Get available quality levels for current YouTube video.
@@ -314,14 +483,6 @@ Get available quality levels for current YouTube video.
 ```javascript
 const qualities = player.getYouTubeQualities();
 console.log('Available qualities:', qualities);
-
-// Output example:
-// [
-//   { id: 'hd1080', label: 'Full HD (1080p)', value: 'hd1080' },
-//   { id: 'hd720', label: 'HD (720p)', value: 'hd720' },
-//   { id: 'large', label: '480p', value: 'large' },
-//   ...
-// ]
 ```
 
 **Returns:** Array of quality objects
@@ -333,20 +494,15 @@ console.log('Available qualities:', qualities);
 Set YouTube video quality.
 
 ```javascript
-// Set to 720p
 player.setYouTubeQuality('hd720');
-
-// Set to 1080p
 player.setYouTubeQuality('hd1080');
-
-// Set to auto
 player.setYouTubeQuality('auto');
 ```
 
 **Parameters:**
 - `quality` (String): Quality level identifier
 
-**Returns:** Boolean - Success status
+**Returns:** void
 
 ---
 
@@ -357,10 +513,21 @@ Get current playback quality.
 ```javascript
 const currentQuality = player.getYouTubeCurrentQuality();
 console.log('Current quality:', currentQuality);
-// Output: 'hd720'
 ```
 
 **Returns:** String - Quality identifier
+
+---
+
+### `player.getYouTubeCaptions()` / `player.setYouTubeCaptions(trackIndex)` / `player.toggleYouTubeCaptions()`
+
+Manage YouTube captions/subtitles tracks.
+
+```javascript
+const captions = player.getYouTubeCaptions();
+player.setYouTubeCaptions(0);
+player.toggleYouTubeCaptions();
+```
 
 ---
 
@@ -382,16 +549,17 @@ player.addEventListener('youtubeplugin:ready', (data) => {
 
 ### `youtubeplugin:videoloaded`
 
-Fired when a YouTube video is loaded.
+Fired when a YouTube video or playlist is loaded.
 
 ```javascript
 player.addEventListener('youtubeplugin:videoloaded', (data) => {
-    console.log('YouTube video loaded:', data.videoId);
+    console.log('YouTube media loaded:', data.videoId, data.playlistId);
 });
 ```
 
 **Event Data:**
-- `videoId` (String): Loaded video ID
+- `videoId` (String|null): Loaded video ID
+- `playlistId` (String|null): Loaded playlist ID
 
 ---
 
@@ -407,6 +575,25 @@ player.addEventListener('youtubeplugin:playerready', (data) => {
 
 ---
 
+### `playlistchange`
+
+Fired when the active video inside a YouTube playlist changes.
+
+```javascript
+player.addEventListener('playlistchange', (data) => {
+    console.log(`Playlist ${data.playlistId}: ${data.fromVideoId} -> ${data.toVideoId} (${data.toIndex + 1}/${data.totalVideos})`);
+});
+```
+
+**Event Data:**
+- `playlistId` (String): Active playlist ID
+- `fromVideoId` (String|null): Previous video ID
+- `toVideoId` (String): New video ID
+- `toIndex` (Number): New zero-based playlist index
+- `totalVideos` (Number): Number of items in the playlist
+
+---
+
 ### `youtubeplugin:qualitiesloaded`
 
 Fired when available quality levels are loaded.
@@ -414,11 +601,6 @@ Fired when available quality levels are loaded.
 ```javascript
 player.addEventListener('youtubeplugin:qualitiesloaded', (data) => {
     console.log('Available qualities:', data.qualities);
-
-    // Create custom quality selector
-    data.qualities.forEach(quality => {
-        console.log(`${quality.label}: ${quality.value}`);
-    });
 });
 ```
 
@@ -433,8 +615,7 @@ Fired when video quality changes.
 
 ```javascript
 player.addEventListener('youtubeplugin:qualitychanged', (data) => {
-    console.log('Quality changed to:', data.quality);
-    console.log('Label:', data.label);
+    console.log('Quality changed to:', data.quality, data.label);
 });
 ```
 
@@ -450,14 +631,14 @@ Fired when YouTube player encounters an error.
 
 ```javascript
 player.addEventListener('youtubeplugin:error', (data) => {
-    console.error('YouTube error:', data.errorMessage);
-    console.error('Error code:', data.errorCode);
+    console.error('Error code:', data.errorCode, 'video:', data.videoId, 'playlist:', data.playlistId);
 });
 ```
 
 **Event Data:**
 - `errorCode` (Number): YouTube error code
-- `errorMessage` (String): Error description
+- `videoId` (String|null): Active video ID
+- `playlistId` (String|null): Active playlist ID
 
 **Error Codes:**
 - `2`: Invalid video ID
@@ -483,9 +664,9 @@ player.addEventListener('paused', (data) => {
     console.log('YouTube video paused');
 });
 
-// End event
+// End event (for playlists, fired only when the last video ends)
 player.addEventListener('ended', (data) => {
-    console.log('YouTube video ended');
+    console.log('YouTube video/playlist ended');
 });
 ```
 
@@ -549,7 +730,7 @@ Create a custom quality selector:
 
 ## Examples
 
-### Example 1: Video Playlist
+### Example 1: Switching Between Videos and Playlists
 
 ```html
 <video id="myVideo" class="video-player"></video>
@@ -557,16 +738,25 @@ Create a custom quality selector:
 <div id="playlist">
     <button onclick="loadVideo('dQw4w9WgXcQ')">Video 1</button>
     <button onclick="loadVideo('9bZkp7q19f0')">Video 2</button>
-    <button onclick="loadVideo('kJQP7kiw5Fk')">Video 3</button>
+    <button onclick="loadPlaylist('PLbfQKeDVlC1c')">YouTube Playlist</button>
 </div>
 
 <script>
     const player = new MYETVPlayer('myVideo', {
-        plugins: { youtube: {} }
+        plugins: {
+            youtube: {
+                showYouTubeUI: true,
+                showPlaylistBar: true
+            }
+        }
     });
 
     function loadVideo(videoId) {
         player.loadYouTubeVideo(videoId);
+    }
+
+    function loadPlaylist(playlistId) {
+        player.loadYouTubePlaylist(playlistId);
     }
 </script>
 ```
@@ -607,7 +797,7 @@ const player = new MYETVPlayer('myVideo', {
 
 // Display video info
 player.addEventListener('youtubeplugin:videoloaded', (data) => {
-    document.getElementById('video-id').textContent = data.videoId;
+    document.getElementById('video-id').textContent = data.videoId || data.playlistId;
 });
 
 player.addEventListener('youtubeplugin:qualitiesloaded', (data) => {
@@ -633,12 +823,12 @@ const player = new MYETVPlayer('myVideo', {
 player.addEventListener('youtubeplugin:error', (data) => {
     const errorDiv = document.createElement('div');
     errorDiv.className = 'error-message';
-    errorDiv.textContent = `Error: ${data.errorMessage}`;
+    errorDiv.textContent = `Error code: ${data.errorCode}`;
 
     document.getElementById('player-container').appendChild(errorDiv);
 
-    // Try fallback video
-    if (data.errorCode === 100 || data.errorCode === 101) {
+    // Try fallback video (for single video mode)
+    if (!player.isYouTubePlaylistActive() && (data.errorCode === 100 || data.errorCode === 101)) {
         setTimeout(() => {
             player.loadYouTubeVideo('FALLBACK_VIDEO_ID');
         }, 3000);
@@ -655,10 +845,14 @@ const player = new MYETVPlayer('myVideo', {
     debug: true,
     plugins: {
         youtube: {
-            videoId: 'dQw4w9WgXcQ',
+            videoId: '3Rgrd-dCCEs',
+            playlistId: 'PLbfQKeDVlC1c',
+            apiKey: 'YOUR_YOUTUBE_DATA_API_KEY',
             autoplay: true,
             quality: 'hd720',
             showYouTubeUI: false,
+            showPlaylistBar: true,
+            playlistBarHeight: 36,
             enableQualityControl: true
         }
     }
@@ -675,7 +869,7 @@ setInterval(() => {
 
 // Log quality changes
 player.addEventListener('youtubeplugin:qualitychanged', (data) => {
-    console.log(`Quality changed from previous to ${data.quality}`);
+    console.log(`Quality changed to ${data.quality}`);
 });
 ```
 
@@ -693,7 +887,8 @@ const player = new MYETVPlayer('myVideo', {
             videoId: 'dQw4w9WgXcQ',
             autoplay: false, // Don't autoplay on mobile
             quality: isMobile ? 'large' : 'hd1080', // Lower quality for mobile
-            showYouTubeUI: isMobile // Use YouTube UI on mobile
+            showYouTubeUI: isMobile, // Use YouTube UI on mobile
+            showPlaylistBar: true
         }
     }
 });
@@ -705,7 +900,16 @@ const player = new MYETVPlayer('myVideo', {
 
 ### Q: Does this plugin work without an API key?
 
-**A:** Yes! The plugin works perfectly without an API key. The `apiKey` option is reserved for future features that might use the YouTube Data API for fetching video metadata.
+**A:** Yes! Playback and playlist navigation work without an API key. Providing `apiKey` (YouTube Data API v3) enables richer metadata features: video chapters, channel watermark, and full video titles/channel names/thumbnails inside the playlist drawer. Without an API key, the playlist drawer falls back to IDs from `ytPlayer.getPlaylist()` with thumbnail images.
+
+---
+
+### Q: How do YouTube playlists behave with `showYouTubeUI: true` vs `false`?
+
+**A:**
+- With `showYouTubeUI: true` (and `showPlaylistBar: true`), a compact bottom bar (`36px` by default) is placed below the resized YouTube iframe with Previous, Next, active title, counter, and playlist drawer toggle.
+- With `showYouTubeUI: false`, the custom player control bar displays Previous, Next, and the playlist drawer button right next to the other controls.
+- Switching between custom and native controls automatically updates the layout.
 
 ---
 
@@ -715,14 +919,19 @@ const player = new MYETVPlayer('myVideo', {
 
 ---
 
-### Q: How do I extract video ID from a YouTube URL?
+### Q: How do I extract video or playlist IDs from a YouTube URL?
 
-**A:** The plugin automatically extracts video IDs from various URL formats:
+**A:** The plugin automatically extracts both video and playlist IDs from standard YouTube URLs:
 - `https://www.youtube.com/watch?v=dQw4w9WgXcQ`
+- `https://www.youtube.com/watch?v=3Rgrd-dCCEs&list=PLbfQKeDVlC1c`
+- `https://www.youtube.com/playlist?list=PLbfQKeDVlC1c`
+- `https://www.youtube.com/playlist/PLbfQKeDVlC1c`
 - `https://youtu.be/dQw4w9WgXcQ`
 - `https://www.youtube.com/embed/dQw4w9WgXcQ`
+- `https://www.youtube.com/shorts/dQw4w9WgXcQ`
+- `https://www.youtube.com/live/dQw4w9WgXcQ`
 
-You can also use the video ID directly: `dQw4w9WgXcQ`
+You can also pass raw IDs directly via `videoId` and/or `playlistId`.
 
 ---
 
@@ -743,7 +952,7 @@ player.play();
 
 ### Q: Does quality switching work immediately?
 
-**A:** Quality switching depends on YouTube's API. The new quality might not apply immediately, especially if the requested quality isn't available or if the video is buffering.
+**A:** Quality switching depends on YouTube's API. The new quality might not apply immediately, especially if the requested quality isn't available or if the video is buffering. In playlist mode, switching quality keeps the active playlist queue intact.
 
 ---
 
@@ -751,7 +960,7 @@ player.play();
 
 **A:** You can use the `showYouTubeUI` option:
 - `false` (default): Use MYETV Player controls
-- `true`: Show YouTube native controls
+- `true`: Show YouTube native controls (plus the optional bottom playlist bar via `showPlaylistBar` / `playlistBarHeight`)
 
 For advanced customization, YouTube's embedded player has limited styling options due to YouTube's policies.
 
@@ -765,11 +974,12 @@ For advanced customization, YouTube's embedded player has limited styling option
 player.addEventListener('youtubeplugin:error', (data) => {
     if (data.errorCode === 101 || data.errorCode === 150) {
         // Video cannot be embedded
-        // Redirect to YouTube or show message
         window.open(`https://youtube.com/watch?v=${player.getYouTubeVideoId()}`, '_blank');
     }
 });
 ```
+
+In playlist mode, unavailable intermediate items are automatically skipped so playback continues to the next video.
 
 ---
 
@@ -795,18 +1005,30 @@ player.addEventListener('youtubeplugin:ready', () => {
 ### Issue: Video not playing
 
 **Possible causes:**
-1. Invalid video ID
-2. Video is private or deleted
+1. Invalid video or playlist ID
+2. Video/playlist is private or deleted
 3. Video is age-restricted
 4. Video cannot be embedded
 
 **Solution:**
 ```javascript
 player.addEventListener('youtubeplugin:error', (data) => {
-    console.error('Error:', data.errorCode, data.errorMessage);
-    // Handle accordingly
+    console.error('Error code:', data.errorCode, 'video:', data.videoId, 'playlist:', data.playlistId);
 });
 ```
+
+---
+
+### Issue: Playlist drawer shows `Video 1`, `Video 2` instead of titles
+
+**Possible causes:**
+- `apiKey` is not configured
+- YouTube Data API v3 quota is exhausted or restricted
+- The playlist is private or an auto-generated Mix (`RD...`) not exposed by `playlistItems`
+
+**Solution:**
+- Configure a valid YouTube Data API v3 key in `apiKey` with access to `playlistItems`.
+- If the playlist was previously cached without titles, clear `myetv_yt_playlist_*` entries from `localStorage`.
 
 ---
 
@@ -851,7 +1073,7 @@ const player = new MYETVPlayer('myVideo', {
 });
 ```
 
-Debug messages will appear in the browser console with the `[YouTube Plugin]` prefix.
+Debug messages will appear in the browser console with the `[YT Plugin]` prefix.
 
 ---
 
@@ -859,6 +1081,7 @@ Debug messages will appear in the browser console with the `[YouTube Plugin]` pr
 
 - **MYETV Player**: [https://www.myetv.tv](https://www.myetv.tv)
 - **YouTube IFrame API**: [YouTube IFrame Player API Documentation](https://developers.google.com/youtube/iframe_api_reference)
+- **YouTube Data API v3**: [PlaylistItems Documentation](https://developers.google.com/youtube/v3/docs/playlistItems/list)
 - **GitHub**: [MYETV Video Player Open Source](https://github.com/OskarCosimo/myetv-video-player-opensource/)
 - **Author**: [https://oskarcosimo.com](https://oskarcosimo.com)
 

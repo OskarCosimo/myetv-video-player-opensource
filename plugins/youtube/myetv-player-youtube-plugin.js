@@ -12,6 +12,7 @@
             this.player = player;
             this.options = {
                 videoId: options.videoId || null,
+                playlistId: options.playlistId || null,
                 apiKey: options.apiKey || null,
                 autoplay: options.autoplay !== undefined ? options.autoplay : false,
                 showYouTubeUI: options.showYouTubeUI !== undefined ? options.showYouTubeUI : false,
@@ -27,7 +28,7 @@
                     : (player.options.titleOverlayOpacity !== undefined ? player.options.titleOverlayOpacity : 0.95),
                 autoLoadFromData: options.autoLoadFromData !== undefined ? options.autoLoadFromData : true,
                 quality: options.quality || 'default',
-                
+
                 enableQualityControl: options.enableQualityControl !== undefined ? options.enableQualityControl : true,
                 enableCaptions: options.enableCaptions !== undefined ? options.enableCaptions : true,
 
@@ -59,7 +60,13 @@
 
             this.ytPlayer = null;
             this.isYouTubeReady = false;
-            this.videoId = this.options.videoId;
+            this.videoId = this.options.videoId || null;
+            this.playlistId = this.options.playlistId || null;
+            this.playlistVideos = [];
+            this.currentPlaylistIndex = -1;
+            this.playlistLoaded = false;
+            this.playlistPrevHandler = null;
+            this.playlistNextHandler = null;
             this.availableQualities = [];
             this.currentQuality = 'default';
             this.currentPlayingQuality = null;
@@ -127,20 +134,249 @@
                 this.autoDetectVideoId();
             }
 
-            if (this.videoId) {
+            if (this.videoId || this.playlistId) {
                 this.waitForAPIThenLoad();
             }
 
             if (this.api.player.options.debug) console.log('[YT Plugin] Setup completed');
         }
 
+        // ===== PLAYLIST HELPERS =====
+
+        isPlaylistMode() {
+            return Boolean(this.playlistId);
+        }
+
+        getPlaylistVideos() {
+            if (this.ytPlayer && typeof this.ytPlayer.getPlaylist === 'function') {
+                try {
+                    const list = this.ytPlayer.getPlaylist();
+                    if (Array.isArray(list) && list.length > 0) {
+                        this.playlistVideos = list;
+                        this.playlistLoaded = true;
+                        return list;
+                    }
+                } catch (e) {
+                    // Ignore API errors while player is initializing
+                }
+            }
+            return this.playlistVideos || [];
+        }
+
+        getCurrentPlaylistIndex() {
+            if (this.ytPlayer && typeof this.ytPlayer.getPlaylistIndex === 'function') {
+                try {
+                    const index = this.ytPlayer.getPlaylistIndex();
+                    if (typeof index === 'number' && index >= 0) {
+                        this.currentPlaylistIndex = index;
+                        return index;
+                    }
+                } catch (e) {
+                    // Ignore API errors while player is initializing
+                }
+            }
+            return this.currentPlaylistIndex;
+        }
+
+        isLastPlaylistItem() {
+            if (!this.isPlaylistMode()) return true;
+
+            const playlist = this.getPlaylistVideos();
+            const currentIndex = this.getCurrentPlaylistIndex();
+
+            // If playlist metadata is available, only trigger ended on the last item
+            if (Array.isArray(playlist) && playlist.length > 0 && currentIndex >= 0) {
+                return currentIndex >= playlist.length - 1;
+            }
+
+            // Safe fallback when YouTube does not expose playlist length
+            return true;
+        }
+
+        nextPlaylistVideo() {
+            if (!this.ytPlayer || !this.isPlaylistMode()) return false;
+
+            const playlist = this.getPlaylistVideos();
+            const currentIndex = this.getCurrentPlaylistIndex();
+            if (playlist.length > 0 && currentIndex >= playlist.length - 1) {
+                return false;
+            }
+
+            try {
+                this.resetEndDetectionState();
+                this.lastSeekTimestamp = Date.now();
+                this.ytPlayer.nextVideo();
+                setTimeout(() => this.updatePlaylistButtonsUI(), 300);
+                return true;
+            } catch (error) {
+                if (this.api.player.options.debug) {
+                    console.error('[YT Plugin] Error switching to next playlist video:', error);
+                }
+                return false;
+            }
+        }
+
+        previousPlaylistVideo() {
+            if (!this.ytPlayer || !this.isPlaylistMode()) return false;
+
+            const playlist = this.getPlaylistVideos();
+            const currentIndex = this.getCurrentPlaylistIndex();
+            if (playlist.length > 0 && currentIndex <= 0) {
+                return false;
+            }
+
+            try {
+                this.resetEndDetectionState();
+                this.lastSeekTimestamp = Date.now();
+                this.ytPlayer.previousVideo();
+                setTimeout(() => this.updatePlaylistButtonsUI(), 300);
+                return true;
+            } catch (error) {
+                if (this.api.player.options.debug) {
+                    console.error('[YT Plugin] Error switching to previous playlist video:', error);
+                }
+                return false;
+            }
+        }
+
+        bindPlaylistButtons() {
+            const prevBtn = this.api.container?.querySelector('.playlist-prev-btn');
+            const nextBtn = this.api.container?.querySelector('.playlist-next-btn');
+
+            if (prevBtn) {
+                if (this.playlistPrevHandler) {
+                    prevBtn.removeEventListener('click', this.playlistPrevHandler);
+                }
+                this.playlistPrevHandler = (e) => {
+                    e.stopPropagation();
+                    this.previousPlaylistVideo();
+                };
+                prevBtn.addEventListener('click', this.playlistPrevHandler);
+            }
+
+            if (nextBtn) {
+                if (this.playlistNextHandler) {
+                    nextBtn.removeEventListener('click', this.playlistNextHandler);
+                }
+                this.playlistNextHandler = (e) => {
+                    e.stopPropagation();
+                    this.nextPlaylistVideo();
+                };
+                nextBtn.addEventListener('click', this.playlistNextHandler);
+            }
+        }
+
+        unbindPlaylistButtons() {
+            const prevBtn = this.api.container?.querySelector('.playlist-prev-btn');
+            const nextBtn = this.api.container?.querySelector('.playlist-next-btn');
+
+            if (prevBtn && this.playlistPrevHandler) {
+                prevBtn.removeEventListener('click', this.playlistPrevHandler);
+                prevBtn.style.display = 'none';
+            }
+            if (nextBtn && this.playlistNextHandler) {
+                nextBtn.removeEventListener('click', this.playlistNextHandler);
+                nextBtn.style.display = 'none';
+            }
+
+            this.playlistPrevHandler = null;
+            this.playlistNextHandler = null;
+        }
+
+        updatePlaylistButtonsUI() {
+            const prevBtn = this.api.container?.querySelector('.playlist-prev-btn');
+            const nextBtn = this.api.container?.querySelector('.playlist-next-btn');
+            if (!prevBtn || !nextBtn) return;
+
+            // Hide custom playlist buttons whenever YouTube native UI is active or not in playlist mode
+            if (!this.isPlaylistMode() || this.options.showYouTubeUI || this.nativeControlsActive) {
+                prevBtn.style.display = 'none';
+                nextBtn.style.display = 'none';
+                return;
+            }
+
+            prevBtn.style.display = 'flex';
+            nextBtn.style.display = 'flex';
+
+            const playlist = this.getPlaylistVideos();
+            const currentIndex = this.getCurrentPlaylistIndex();
+
+            const canGoPrev = (playlist.length > 0 && currentIndex >= 0) ? currentIndex > 0 : true;
+            const canGoNext = (playlist.length > 0 && currentIndex >= 0) ? currentIndex < playlist.length - 1 : true;
+
+            prevBtn.disabled = !canGoPrev;
+            prevBtn.style.opacity = canGoPrev ? '1' : '0.4';
+            prevBtn.style.cursor = canGoPrev ? 'pointer' : 'not-allowed';
+
+            nextBtn.disabled = !canGoNext;
+            nextBtn.style.opacity = canGoNext ? '1' : '0.4';
+            nextBtn.style.cursor = canGoNext ? 'pointer' : 'not-allowed';
+        }
+
+        syncCurrentPlaylistVideoData() {
+            if (!this.ytPlayer || !this.isPlaylistMode()) return;
+
+            let newVideoId = null;
+            try {
+                if (typeof this.ytPlayer.getVideoData === 'function') {
+                    const data = this.ytPlayer.getVideoData();
+                    if (data && data.video_id) {
+                        newVideoId = data.video_id;
+                    }
+                }
+            } catch (e) {
+                return;
+            }
+
+            const playlist = this.getPlaylistVideos();
+            const currentIndex = this.getCurrentPlaylistIndex();
+
+            if (newVideoId && newVideoId !== this.videoId) {
+                const previousVideoId = this.videoId;
+                this.videoId = newVideoId;
+                this.resetEndDetectionState();
+                this.qualityCheckAttempts = 0;
+                this.captionCheckAttempts = 0;
+
+                // Clear previous video chapters before loading the next video's chapters
+                const progressContainer = this.api.container?.querySelector('.progress-container');
+                if (progressContainer) {
+                    progressContainer.querySelectorAll('.chapter-marker, .chapter-segment, .yt-chapter-tooltip').forEach(el => el.remove());
+                }
+                this.chapters = [];
+                this.stopChapterNameMonitoring();
+
+                if (this.options.apiKey && this.options.showYoutubeChapters) {
+                    this.fetchVideoChapters(this.videoId).then(chapters => {
+                        if (chapters) {
+                            this.displayChaptersOnProgressBar(chapters);
+                        }
+                    });
+                }
+
+                if (this.options.enableChannelWatermark) {
+                    this.updatePlayerWatermark();
+                }
+
+                this.api.triggerEvent('playlistchange', {
+                    playlistId: this.playlistId,
+                    fromVideoId: previousVideoId,
+                    toVideoId: newVideoId,
+                    toIndex: currentIndex,
+                    totalVideos: playlist.length
+                });
+            }
+
+            this.updatePlaylistButtonsUI();
+        }
+
         /**
          * Fetch YouTube channel information using YouTube Data API v3
          */
         async fetchChannelInfo(videoId) {
-            if (!this.options.apiKey) {
+            if (!this.options.apiKey || !videoId) {
                 if (this.api.player.options.debug) {
-                    console.warn('[YT Plugin] API Key required to fetch channel information');
+                    console.warn('[YT Plugin] API Key and video ID required to fetch channel information');
                 }
                 return null;
             }
@@ -409,6 +645,9 @@
             if (pipBtn) {
                 pipBtn.style.display = 'none';
             }
+
+            // Keep playlist buttons synchronized with UI visibility mode
+            this.updatePlaylistButtonsUI();
 
             // Add max-height and scroll to settings menu on mobile
             if (settingsMenu) {
@@ -742,8 +981,15 @@
 
         addPlayerMethods() {
             this.player.loadYouTubeVideo = (videoId, options = {}) => this.loadVideo(videoId, options);
+            this.player.loadYouTubePlaylist = (playlistId, options = {}) => this.loadPlaylist(playlistId, options);
             this.player.getYouTubeVideoId = () => this.videoId;
+            this.player.getYouTubePlaylistId = () => this.playlistId;
             this.player.isYouTubeActive = () => this.ytPlayer !== null;
+            this.player.isYouTubePlaylistActive = () => this.isPlaylistMode();
+            this.player.getYouTubePlaylist = () => this.getPlaylistVideos();
+            this.player.getYouTubePlaylistIndex = () => this.getCurrentPlaylistIndex();
+            this.player.nextYouTubeVideo = () => this.nextPlaylistVideo();
+            this.player.prevYouTubeVideo = () => this.previousPlaylistVideo();
             this.player.getYouTubeQualities = () => this.getAvailableQualities();
             this.player.setYouTubeQuality = (quality) => this.setQuality(quality);
             this.player.getYouTubeCurrentQuality = () => this.getCurrentQuality();
@@ -760,20 +1006,28 @@
 
         autoDetectVideoId() {
             const dataVideoId = this.api.video.getAttribute('data-video-id');
+            const dataPlaylistId = this.api.video.getAttribute('data-playlist-id');
             const dataVideoType = this.api.video.getAttribute('data-video-type');
 
-            if (dataVideoId && dataVideoType === 'youtube') {
-                this.videoId = dataVideoId;
-                if (this.api.player.options.debug) console.log('[YT Plugin] Video ID from data-video-id:', this.videoId);
+            if (dataVideoType === 'youtube' && (dataVideoId || dataPlaylistId)) {
+                if (dataVideoId) this.videoId = dataVideoId;
+                if (dataPlaylistId) this.playlistId = dataPlaylistId;
+                if (this.api.player.options.debug) {
+                    console.log('[YT Plugin] Detected from data attributes:', { videoId: this.videoId, playlistId: this.playlistId });
+                }
                 return;
             }
 
             const src = this.api.video.src || this.api.video.currentSrc;
             if (src) {
                 const extractedId = this.extractYouTubeVideoId(src);
-                if (extractedId) {
-                    this.videoId = extractedId;
-                    if (this.api.player.options.debug) console.log('[YT Plugin] Video ID from src:', this.videoId);
+                const extractedPlaylistId = this.extractYouTubePlaylistId(src);
+                if (extractedId || extractedPlaylistId) {
+                    if (extractedId) this.videoId = extractedId;
+                    if (extractedPlaylistId) this.playlistId = extractedPlaylistId;
+                    if (this.api.player.options.debug) {
+                        console.log('[YT Plugin] Detected from src:', { videoId: this.videoId, playlistId: this.playlistId });
+                    }
                     return;
                 }
             }
@@ -784,9 +1038,13 @@
                 const sourceType = source.getAttribute('type');
                 if (sourceType === 'video/youtube' || sourceType === 'video/x-youtube') {
                     const extractedId = this.extractYouTubeVideoId(sourceSrc);
-                    if (extractedId) {
-                        this.videoId = extractedId;
-                        if (this.api.player.options.debug) console.log('[YT Plugin] Video ID from source:', this.videoId);
+                    const extractedPlaylistId = this.extractYouTubePlaylistId(sourceSrc);
+                    if (extractedId || extractedPlaylistId) {
+                        if (extractedId) this.videoId = extractedId;
+                        if (extractedPlaylistId) this.playlistId = extractedPlaylistId;
+                        if (this.api.player.options.debug) {
+                            console.log('[YT Plugin] Detected from source:', { videoId: this.videoId, playlistId: this.playlistId });
+                        }
                         return;
                     }
                 }
@@ -800,8 +1058,13 @@
                 if (window.YT && window.YT.Player && typeof window.YT.Player === 'function') {
                     // API is ready
                     this.isYouTubeReady = true;
-                    if (this.api.player.options.debug) console.log('[YT Plugin] API confirmed ready, loading video');
-                    this.loadVideo(this.videoId);
+                    if (this.api.player.options.debug) {
+                        console.log('[YT Plugin] API confirmed ready, loading YouTube media', {
+                            videoId: this.videoId,
+                            playlistId: this.playlistId
+                        });
+                    }
+                    this.loadVideo(this.videoId, { playlistId: this.playlistId });
                 } else {
                     // API not ready yet, check again
                     if (this.api.player.options.debug) console.log('[YT Plugin] API not ready, retrying in 100ms...');
@@ -834,9 +1097,10 @@
         checkForYouTubeUrl() {
             const src = this.api.video.src || this.api.video.currentSrc;
             const videoId = this.extractYouTubeVideoId(src);
+            const playlistId = this.extractYouTubePlaylistId(src);
 
-            if (videoId && videoId !== this.videoId) {
-                this.loadVideo(videoId);
+            if ((videoId && videoId !== this.videoId) || (playlistId && playlistId !== this.playlistId)) {
+                this.loadVideo(videoId || null, { playlistId: playlistId || null });
                 return true;
             }
             return false;
@@ -847,11 +1111,29 @@
             url = url.trim();
 
             const patterns = [
-                /(?:youtube\.com\/watch\?v=)([^&\n?#]+)/,
-                /(?:youtu\.be\/)([^&\n?#]+)/,
-                /(?:youtube\.com\/embed\/)([^&\n?#]+)/,
-                /(?:youtube\.com\/shorts\/)([^&\n?#]+)/,
+                /[?&]v=([^&\n?#]+)/,
+                /(?:youtu\.be\/(?:live\/)?)([^&\n?#\/]+)/,
+                /(?:youtube\.com\/embed\/)([^&\n?#\/]+)/,
+                /(?:youtube\.com\/shorts\/)([^&\n?#\/]+)/,
+                /(?:youtube\.com\/live\/)([^&\n?#\/]+)/,
+                /(?:youtube\.com\/v\/)([^&\n?#\/]+)/,
                 /^([a-zA-Z0-9_-]{11})$/
+            ];
+
+            for (const pattern of patterns) {
+                const match = url.match(pattern);
+                if (match && match[1] && match[1].toLowerCase() !== 'videoseries') return match[1];
+            }
+            return null;
+        }
+
+        extractYouTubePlaylistId(url) {
+            if (!url) return null;
+            url = url.trim();
+
+            const patterns = [
+                /[?&]list=([^&\n?#]+)/,
+                /(?:youtube\.com\/playlist\/)([a-zA-Z0-9_-]+)/
             ];
 
             for (const pattern of patterns) {
@@ -884,6 +1166,7 @@
          */
         checkShortAutoLoopEnd(currentTime, duration) {
             if (!this.ytPlayer || this.isLiveStream) return;
+            if (this.isPlaylistMode() && !this.isLastPlaylistItem()) return;
             if (this.api.player.options.loop) return;
             if (this.nativeEndedFired || this.shortEndTriggered) return;
             if (typeof currentTime !== 'number' || typeof duration !== 'number' || duration <= 0) return;
@@ -986,20 +1269,45 @@
             });
         }
 
+        loadPlaylist(playlistId, options = {}) {
+            if (!playlistId) {
+                if (this.api.player.options.debug) console.error('[YT Plugin] No playlist ID provided');
+                return;
+            }
+            this.loadVideo(options.videoId || null, { ...options, playlistId });
+        }
+
         loadVideo(videoId, options = {}) {
-            if (!videoId) {
-                if (this.api.player.options.debug) console.error('[YT Plugin] No video ID provided');
+            if (options.playlistId !== undefined) {
+                this.playlistId = options.playlistId || null;
+            }
+
+            const normalizedVideoId = videoId ? String(videoId).trim() : null;
+            const normalizedPlaylistId = this.playlistId ? String(this.playlistId).trim() : null;
+
+            if (!normalizedVideoId && !normalizedPlaylistId) {
+                if (this.api.player.options.debug) console.error('[YT Plugin] No video ID or playlist ID provided');
                 return;
             }
 
             if (!this.isYouTubeReady) {
                 if (this.api.player.options.debug) console.log('[YT Plugin] Waiting for API...');
-                setTimeout(() => this.loadVideo(videoId, options), 100);
+                setTimeout(() => this.loadVideo(normalizedVideoId, options), 100);
                 return;
             }
 
-            if (this.api.player.options.debug) console.log('[YT Plugin] Loading video:', videoId);
-            this.videoId = videoId;
+            if (this.api.player.options.debug) {
+                console.log('[YT Plugin] Loading YouTube media:', {
+                    videoId: normalizedVideoId,
+                    playlistId: normalizedPlaylistId
+                });
+            }
+
+            this.videoId = normalizedVideoId;
+            this.playlistId = normalizedPlaylistId;
+            this.playlistVideos = [];
+            this.currentPlaylistIndex = -1;
+            this.playlistLoaded = false;
             this.qualityCheckAttempts = 0;
             this.captionCheckAttempts = 0;
             this.subtitlesMenuCreated = false;
@@ -1056,11 +1364,15 @@
                 ...options.playerVars
             };
 
+            if (this.playlistId) {
+                playerVars.listType = 'playlist';
+                playerVars.list = this.playlistId;
+            }
+
             if (this.api.player.options.debug) console.log('[YT Plugin] Player vars:', playerVars);
 
             // Prepare player configuration
             const playerConfig = {
-                videoId: videoId,
                 playerVars: playerVars,
                 events: {
                     'onReady': (e) => this.onPlayerReady(e),
@@ -1070,6 +1382,11 @@
                     'onApiChange': (e) => this.onApiChange(e)
                 }
             };
+
+            // Omit videoId when loading a playlist-only URL so YouTube starts from the first playlist item
+            if (this.videoId) {
+                playerConfig.videoId = this.videoId;
+            }
 
             // Add no-cookie host if option is enabled (helps with Firefox bot detection)
             if (this.options.noCookie) {
@@ -1092,7 +1409,10 @@
             }, 500);
 
             if (this.api.player.options.debug) console.log('[YT Plugin] YouTube player created');
-            this.api.triggerEvent('youtubeplugin:videoloaded', { videoId });
+            this.api.triggerEvent('youtubeplugin:videoloaded', {
+                videoId: this.videoId,
+                playlistId: this.playlistId
+            });
         }
 
         setAdaptiveQuality() {
@@ -1452,7 +1772,22 @@
     }
 `;
             document.head.appendChild(forceVisibilityCSS);
-            if (this.api.player.options.debug) console.log('[YT Plugin] 🎨 CSS force visibility injected');
+            if (this.api.player.options.debug) console.log('[YT Plugin] CSS force visibility injected');
+
+            // Populate initial video ID and playlist state when playing a playlist-only URL
+            if (this.isPlaylistMode()) {
+                this.bindPlaylistButtons();
+                try {
+                    const data = this.ytPlayer.getVideoData ? this.ytPlayer.getVideoData() : null;
+                    if (!this.videoId && data && data.video_id) {
+                        this.videoId = data.video_id;
+                    }
+                } catch (e) {
+                    // Ignore until playlist metadata becomes available
+                }
+                this.updatePlaylistButtonsUI();
+                setTimeout(() => this.updatePlaylistButtonsUI(), 800);
+            }
 
             // Enable YouTube clicks if option is set
             if (this.options.mouseClick) {
@@ -1516,7 +1851,7 @@
                 this.forceHideCustomControls();
             }
 
-            // Handle responsive layout for PiP and subtitles buttons
+            // Handle responsive layout for PiP, playlist, and subtitles buttons
             this.handleResponsiveLayout();
 
             this.playAttemptTimeout = null;
@@ -1547,12 +1882,12 @@
             }
 
             // Update player watermark with channel data
-            if (this.options.enableChannelWatermark) {
+            if (this.options.enableChannelWatermark && this.videoId) {
                 this.updatePlayerWatermark();
             }
 
-            // Load and display chapters if API key is available
-            if (this.options.apiKey) {
+            // Load and display chapters if API key and videoId are available
+            if (this.options.apiKey && this.videoId) {
                 this.fetchVideoChapters(this.videoId).then(chapters => {
                     if (chapters) {
                         this.displayChaptersOnProgressBar(chapters);
@@ -1727,8 +2062,8 @@
 
         handleLiveStreamUI() {
             if (this.api.player.options.debug) {
-                console.log('[YT Plugin] 🎬 Applying live stream UI changes');
-                console.log('[YT Plugin] 📦 Container:', this.api.container);
+                console.log('[YT Plugin] Applying live stream UI changes');
+                console.log('[YT Plugin] Container:', this.api.container);
             }
 
             // Stop time update for live streams
@@ -1788,7 +2123,7 @@
                     const testSeekPosition = Math.max(0, currentTime - 5);
 
                     if (this.api.player.options.debug) {
-                        console.log('[YT Plugin] 🔍 Testing DVR availability...');
+                        console.log('[YT Plugin] Testing DVR availability...');
                     }
 
                     this.ytPlayer.seekTo(testSeekPosition, true);
@@ -1824,7 +2159,7 @@
                             this.modifyProgressBarForLive();
 
                             if (this.api.player.options.debug) {
-                                console.log('[YT Plugin] ❌ DVR DISABLED - progress bar locked with darkgoldenrod');
+                                console.log('[YT Plugin] DVR DISABLED - progress bar locked with darkgoldenrod');
                             }
                         }
                     }, 500);
@@ -1916,7 +2251,7 @@
                 this.ytPlayer.seekTo(duration, true);
 
                 if (this.api.player.options.debug) {
-                    console.log('[YT Plugin] ⏩ Seeking to live edge:', duration);
+                    console.log('[YT Plugin] Seeking to live edge:', duration);
                 }
 
                 // Immediately update badge to red (will be confirmed by monitoring)
@@ -2048,7 +2383,7 @@
                             badge.title = 'Livestreaming in Pause';
 
                             if (this.api.player.options.debug) {
-                                console.log('[YT Plugin] 🟠 Live paused (monitoring)');
+                                console.log('[YT Plugin] Live paused (monitoring)');
                             }
                         } else if (playerState === YT.PlayerState.PLAYING) {
                             // Only update color if playing
@@ -2061,7 +2396,7 @@
                                 this.isAtLiveEdge = false;
 
                                 if (this.api.player.options.debug) {
-                                    console.log('[YT Plugin] ⚫ De-synced, latency:', latency.toFixed(1), 's');
+                                    console.log('[YT Plugin] De-synced, latency:', latency.toFixed(1), 's');
                                 }
                             } else {
                                 // AT LIVE EDGE - Red background
@@ -2071,7 +2406,7 @@
                                 this.isAtLiveEdge = true;
 
                                 if (this.api.player.options.debug) {
-                                    console.log('[YT Plugin] 🔴 At live edge');
+                                    console.log('[YT Plugin] At live edge');
                                 }
                             }
                         }
@@ -2087,7 +2422,7 @@
 
         handleLiveStreamEnded() {
             if (this.api.player.options.debug) {
-                console.log('[YT Plugin] 📹 Handling live stream end transition');
+                console.log('[YT Plugin] Handling live stream end transition');
             }
 
             // Stop live monitoring
@@ -2507,7 +2842,7 @@
 
         showYouTubeControls() {
             if (this.api.player.options.debug) {
-                console.log('[YT Plugin] 🔴 Showing YouTube controls');
+                console.log('[YT Plugin] Showing YouTube controls');
             }
 
             let iframe = this.api.container.querySelector('iframe');
@@ -2536,7 +2871,7 @@
                 // Auto-restore after 10 seconds
                 this.youtubeControlsTimeout = setTimeout(() => {
                     if (this.api.player.options.debug) {
-                        console.log('[YT Plugin] ⏰ Restoring custom controls after 10 seconds');
+                        console.log('[YT Plugin] Restoring custom controls after 10 seconds');
                     }
                     this.hideYouTubeControls();
                 }, 10000);
@@ -2545,7 +2880,7 @@
 
         hideYouTubeControls() {
             if (this.api.player.options.debug) {
-                console.log('[YT Plugin] 🔙 Hiding YouTube controls');
+                console.log('[YT Plugin] Hiding YouTube controls');
             }
 
             // Clear timeout if exists
@@ -2575,6 +2910,8 @@
             if (titleOverlay) {
                 titleOverlay.style.display = '';
             }
+
+            this.updatePlaylistButtonsUI();
 
             if (this.api.player.options.debug) {
                 console.log('[YT Plugin]  Custom controls restored');
@@ -2681,6 +3018,9 @@
             // Set flag to block control bar from showing
             this.nativeControlsActive = true;
 
+            // Hide custom playlist buttons while native YouTube controls are visible
+            this.updatePlaylistButtonsUI();
+
             // Create Return to Custom Controls button
             this.createReturnButton();
 
@@ -2733,6 +3073,9 @@
 
             // Clear flag to re-enable control bar behavior
             this.nativeControlsActive = false;
+
+            // Restore custom playlist buttons when returning to custom UI in playlist mode
+            this.updatePlaylistButtonsUI();
 
             // Remove return button
             if (this.returnButton) {
@@ -2871,7 +3214,7 @@
         }
 
         setQuality(quality) {
-            console.log('[YT Plugin] 🎯 CSS Trick - Setting quality to:', quality);
+            console.log('[YT Plugin] CSS Trick - Setting quality to:', quality);
 
             if (!this.ytPlayer) return;
 
@@ -2901,15 +3244,15 @@
             const containerWidth = container.offsetWidth;
             const containerHeight = container.offsetHeight;
 
-            console.log('[YT Plugin] 📐 Container:', containerWidth, 'x', containerHeight);
-            console.log('[YT Plugin] 🎯 Target iframe:', targetSize.width, 'x', targetSize.height);
+            console.log('[YT Plugin] Container:', containerWidth, 'x', containerHeight);
+            console.log('[YT Plugin] Target iframe:', targetSize.width, 'x', targetSize.height);
 
             // Calculate scale to fit target size into container
             const scaleX = containerWidth / targetSize.width;
             const scaleY = containerHeight / targetSize.height;
             const scale = Math.max(scaleX, scaleY); // Use larger scale to cover container
 
-            console.log('[YT Plugin] 📏 Scale:', scale);
+            console.log('[YT Plugin] Scale:', scale);
 
             // Set iframe to target size
             iframe.style.width = targetSize.width + 'px';
@@ -2919,33 +3262,37 @@
             iframe.style.transform = `scale(${scale})`;
             iframe.style.transformOrigin = 'top left';
 
-            // Reload video with new size
-            const currentTime = this.ytPlayer.getCurrentTime();
-            const wasPlaying = this.ytPlayer.getPlayerState() === YT.PlayerState.PLAYING;
+            // Keep playlist queue intact when changing quality in playlist mode
+            if (this.isPlaylistMode()) {
+                this.ytPlayer.setPlaybackQuality(quality);
+            } else {
+                const currentTime = this.ytPlayer.getCurrentTime();
+                const wasPlaying = this.ytPlayer.getPlayerState() === YT.PlayerState.PLAYING;
 
-            this.ytPlayer.loadVideoById({
-                videoId: this.videoId,
-                startSeconds: currentTime,
-                suggestedQuality: quality
-            });
+                this.ytPlayer.loadVideoById({
+                    videoId: this.videoId,
+                    startSeconds: currentTime,
+                    suggestedQuality: quality
+                });
 
-            if (wasPlaying) {
-                setTimeout(() => {
-                    this.ytPlayer.playVideo();
-                    console.log('[YT Plugin] ▶️ Auto-play');
-                }, 800);
+                if (wasPlaying) {
+                    setTimeout(() => {
+                        this.ytPlayer.playVideo();
+                        console.log('[YT Plugin] Auto-play');
+                    }, 800);
+                }
             }
 
             // Verify after 2 seconds
             setTimeout(() => {
                 if (!this.ytPlayer) return;
                 const actualQuality = this.ytPlayer.getPlaybackQuality();
-                console.log('[YT Plugin] 🎬 Quality AFTER trick:', actualQuality);
+                console.log('[YT Plugin] Quality AFTER trick:', actualQuality);
 
                 if (actualQuality === quality || quality === 'default') {
                     console.log('[YT Plugin]  CSS TRICK WORKED!');
                 } else {
-                    console.log('[YT Plugin] ⚠️ Partially worked - got:', actualQuality);
+                    console.log('[YT Plugin] Partially worked - got:', actualQuality);
                 }
             }, 2000);
 
@@ -2984,7 +3331,7 @@
                             lastBufferTime = currentTime;
 
                             if (this.api.player.options.debug) {
-                                console.log('[YT Plugin] 🔴 Buffer #' + consecutiveBuffers);
+                                console.log('[YT Plugin] Buffer #' + consecutiveBuffers);
                             }
                         }
 
@@ -3003,7 +3350,7 @@
                                 const availableQualities = this.ytPlayer.getAvailableQualityLevels();
 
                                 if (this.api.player.options.debug) {
-                                    console.log('[YT Plugin] 🔻 Excessive buffering - attempting quality reduction');
+                                    console.log('[YT Plugin] Excessive buffering - attempting quality reduction');
                                     console.log('[YT Plugin] Current:', currentQuality);
                                     console.log('[YT Plugin] Available:', availableQualities);
                                 }
@@ -3018,7 +3365,7 @@
 
                                     if (availableQualities.includes(lowerQuality)) {
                                         if (this.api.player.options.debug) {
-                                            console.log('[YT Plugin] 📉 Downgrading to:', lowerQuality);
+                                            console.log('[YT Plugin] Downgrading to:', lowerQuality);
                                         }
 
                                         // Set quality WITHOUT interrupting playback
@@ -3038,7 +3385,7 @@
                                     }
                                 } else {
                                     if (this.api.player.options.debug) {
-                                        console.log('[YT Plugin] ⚠️ Already at lowest quality');
+                                        console.log('[YT Plugin] Already at lowest quality');
                                     }
                                 }
                             }
@@ -3684,13 +4031,13 @@
          */
         hideControlsForYouTube() {
             if (this.api.player.options.debug) {
-                console.log('🔴 hideControlsForYouTube() called');
+                console.log('hideControlsForYouTube() called');
             }
             // Check mouse over controls (same as player)
             const isTouchDevice = 'ontouchstart' in window || navigator.maxTouchPoints > 0;
             if (this.api.player.mouseOverControls && !isTouchDevice) {
                 if (this.api.player.options.debug) {
-                    console.log('   ❌ Not hiding - mouse still over controls');
+                    console.log('   Not hiding - mouse still over controls');
                 }
                 return;
             }
@@ -3701,7 +4048,7 @@
                 // If YouTube is paused, do not hide controls
                 if (ytState === 2) { // YT.PlayerState.PAUSED
                     if (this.api.player.options.debug) {
-                        console.log('   ❌ Not hiding - YouTube player is paused');
+                        console.log('   Not hiding - YouTube player is paused');
                     }
                     return;
                 }
@@ -3758,7 +4105,7 @@
                 clearTimeout(this.youtubeAutoHideTimer);
                 this.youtubeAutoHideTimer = null;
                 if (this.api.player.options.debug) {
-                    console.log('🔄 YouTube timer reset (mouse moved)');
+                    console.log('YouTube timer reset (mouse moved)');
                 }
             }
 
@@ -3766,7 +4113,7 @@
             const isTouchDevice = 'ontouchstart' in window || navigator.maxTouchPoints > 0;
             if (this.api.player.mouseOverControls && !isTouchDevice) {
                 if (this.api.player.options.debug) {
-                    console.log('🔄 Not starting timer - mouse on controls');
+                    console.log('Not starting timer - mouse on controls');
                 }
                 return;
             }
@@ -3777,7 +4124,7 @@
                 // do not start timer if YouTube is paused or unstarted (e.g. members-only paused state)
                 if (ytState === 2 || ytState === -1) { // PAUSED or UNSTARTED
                     if (this.api.player.options.debug) {
-                        console.log('🔄 Not starting timer - YouTube paused/unstarted');
+                        console.log('Not starting timer - YouTube paused/unstarted');
                     }
                     return;
                 }
@@ -3785,12 +4132,12 @@
 
             // start new timer
             if (this.api.player.options.debug) {
-                console.log('🔄 Starting new YouTube timer');
+                console.log('Starting new YouTube timer');
             }
 
             this.youtubeAutoHideTimer = setTimeout(() => {
                 if (this.api.player.options.debug) {
-                    console.log('⏰ YouTube timer expired (after mouse move)');
+                    console.log('YouTube timer expired (after mouse move)');
                 }
                 this.hideControlsForYouTube();
             }, this.api.player.options.autoHideDelay || 3000);
@@ -3819,6 +4166,11 @@
                     this.suppressPauseTimer = null;
                 }
                 return;
+            }
+
+            // Sync playlist item metadata and buttons across playback transitions
+            if (this.isPlaylistMode() && (event.data === YT.PlayerState.PLAYING || event.data === YT.PlayerState.CUED || event.data === YT.PlayerState.PAUSED)) {
+                this.syncCurrentPlaylistVideoData();
             }
 
             // Immediately check for Short wrap-around when entering BUFFERING or PLAYING
@@ -3863,7 +4215,7 @@
 
             if (event.data === YT.PlayerState.PLAYING) {
                 if (this.api.player.options.debug) {
-                    console.log('🟢 PLAYING STATE HANDLER:');
+                    console.log('PLAYING STATE HANDLER:');
                 }
                 if (this.api.container) {
                     this.api.container.classList.remove('video-paused');
@@ -3897,7 +4249,7 @@
                     }
                     this.youtubeAutoHideTimer = setTimeout(() => {
                         if (this.api.player.options.debug) {
-                            console.log('   ⏰ YouTube plugin timer expired!');
+                            console.log('   YouTube plugin timer expired!');
                         }
                         this.hideControlsForYouTube();
                     }, this.api.player.options.autoHideDelay || 3000);
@@ -3906,7 +4258,7 @@
                     }
                 }
                 if (this.api.player.options.debug) {
-                    console.log('🟢 PLAYING handler completed');
+                    console.log('PLAYING handler completed');
                 }
             }
 
@@ -4027,6 +4379,11 @@
                     break;
 
                 case YT.PlayerState.ENDED:
+                    // Ignore intermediate playlist video endings so YouTube advances automatically
+                    if (this.isPlaylistMode() && !this.isLastPlaylistItem()) {
+                        this.resetEndDetectionState();
+                        break;
+                    }
                     if (this.shortEndTriggered) {
                         break;
                     }
@@ -4069,23 +4426,32 @@
             ];
 
             if (unavailableErrors.includes(errorCode)) {
-                if (this.api.player.options.debug) {
-                    console.log('[YT Plugin] Video unavailable, triggering ended event');
+                // Skip to the next item instead of ending the entire playlist
+                if (this.isPlaylistMode() && !this.isLastPlaylistItem()) {
+                    if (this.api.player.options.debug) {
+                        console.log('[YT Plugin] Playlist item unavailable, advancing to next video');
+                    }
+                    this.nextPlaylistVideo();
+                } else {
+                    if (this.api.player.options.debug) {
+                        console.log('[YT Plugin] Video unavailable, triggering ended event');
+                    }
+
+                    // Trigger the ended event from your player API
+                    this.api.triggerEvent('ended', {
+                        reason: 'video_unavailable',
+                        errorCode: errorCode
+                    });
+
+                    // Optional: show poster overlay again
+                    this.showPosterOverlay();
                 }
-
-                // Trigger the ended event from your player API
-                this.api.triggerEvent('ended', {
-                    reason: 'video_unavailable',
-                    errorCode: errorCode
-                });
-
-                // Optional: show poster overlay again
-                this.showPosterOverlay();
             }
 
             this.api.triggerEvent('youtubeplugin:error', {
                 errorCode: errorCode,
-                videoId: this.videoId
+                videoId: this.videoId,
+                playlistId: this.playlistId
             });
         }
 
@@ -4112,6 +4478,23 @@
                 } else {
                     originalPause.call(this.player);
                 }
+            };
+
+            // Override playlist navigation methods when playing a YouTube playlist
+            const originalNextVideo = this.player.nextVideo;
+            this.player.nextVideo = () => {
+                if (this.isPlaylistMode()) {
+                    return this.nextPlaylistVideo();
+                }
+                return originalNextVideo ? originalNextVideo.call(this.player) : false;
+            };
+
+            const originalPrevVideo = this.player.prevVideo;
+            this.player.prevVideo = () => {
+                if (this.isPlaylistMode()) {
+                    return this.previousPlaylistVideo();
+                }
+                return originalPrevVideo ? originalPrevVideo.call(this.player) : false;
             };
 
             // Override seek method
@@ -4734,10 +5117,10 @@
                 return null;
             }
 
-            // Check if API key is available
-            if (!this.options.apiKey) {
+            // Check if API key and videoId are available
+            if (!this.options.apiKey || !videoId) {
                 if (this.api.player.options.debug) {
-                    console.warn('YT Plugin: API Key required to fetch chapters');
+                    console.warn('YT Plugin: API Key and video ID required to fetch chapters');
                 }
                 return null;
             }
@@ -4877,7 +5260,7 @@
             }
 
             if (this.api.player.options.debug) {
-                console.log('[YT Plugin] ❌ No valid chapters found (requires ≥3 chapters starting at 0:00)');
+                console.log('[YT Plugin] No valid chapters found (requires ≥3 chapters starting at 0:00)');
                 console.log('[YT Plugin] Debug: Found', chapters.length, 'chapters, first time:', chapters[0]?.time);
             }
             return null;
@@ -5416,6 +5799,10 @@
             if (this.api.player.options.debug) console.log('[YT Plugin] Disposing');
 
             this.resetEndDetectionState();
+            this.unbindPlaylistButtons();
+            this.playlistVideos = [];
+            this.currentPlaylistIndex = -1;
+            this.playlistLoaded = false;
 
             // Stop cursor sync interval
             if (this.cursorSyncInterval) {
